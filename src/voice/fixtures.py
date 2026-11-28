@@ -298,3 +298,124 @@ def error_event_stream(session_id: str = "fixture-session-err") -> List[Transcri
             sequence_number=2,
         ),
     ]
+
+
+# ==============================================================================
+# Week 4 Regression Fixtures (Days 28-29 CI Verification)
+# ==============================================================================
+
+def regression_jitter_audio_events(
+    session_id: str = "reg-fixture-jitter",
+    chunk_size_bytes: int = 3200,
+) -> list:
+    """Regression fixture: W1 AudioEvent stream arriving out-of-order [0, 2, 1, 4, 3]."""
+    from src.voice.event_stream import AudioEvent
+
+    pcm = b"\x04\x00" * (chunk_size_bytes // 2)
+    return [
+        AudioEvent.started(session_id=session_id),
+        AudioEvent.chunk(session_id, pcm, chunk_index=0, timestamp_ms=0),
+        AudioEvent.chunk(session_id, pcm, chunk_index=2, timestamp_ms=200),
+        AudioEvent.chunk(session_id, pcm, chunk_index=1, timestamp_ms=100),
+        AudioEvent.chunk(session_id, pcm, chunk_index=4, timestamp_ms=400),
+        AudioEvent.chunk(session_id, pcm, chunk_index=3, timestamp_ms=300),
+        AudioEvent.ended(session_id=session_id),
+    ]
+
+
+def regression_missing_chunk_audio_events(
+    session_id: str = "reg-fixture-missing",
+    chunk_size_bytes: int = 3200,
+) -> list:
+    """Regression fixture: W1 AudioEvent stream with dropped chunk index 1 -> [0, 2, 3, 4]."""
+    from src.voice.event_stream import AudioEvent
+
+    pcm = b"\x05\x00" * (chunk_size_bytes // 2)
+    return [
+        AudioEvent.started(session_id=session_id),
+        AudioEvent.chunk(session_id, pcm, chunk_index=0, timestamp_ms=0),
+        # chunk_index=1 intentionally omitted
+        AudioEvent.chunk(session_id, pcm, chunk_index=2, timestamp_ms=200),
+        AudioEvent.chunk(session_id, pcm, chunk_index=3, timestamp_ms=300),
+        AudioEvent.chunk(session_id, pcm, chunk_index=4, timestamp_ms=400),
+        AudioEvent.ended(session_id=session_id),
+    ]
+
+
+def regression_confidence_and_revision_events(
+    session_id: str = "reg-fixture-conf-rev",
+) -> List[TranscriptEvent]:
+    """Regression fixture: interim revisions followed by low-confidence and high-confidence finals."""
+    return [
+        make_event(TranscriptEventType.SPEECH_STARTED, session_id, sequence_number=1, timestamp_offset_ms=0),
+        make_event(
+            TranscriptEventType.INTERIM_TRANSCRIPT,
+            session_id,
+            segment=make_segment("Testing", 0, 250, is_final=False, confidence=0.72, segment_id="reg-seg-1"),
+            sequence_number=2,
+            timestamp_offset_ms=250,
+        ),
+        make_event(
+            TranscriptEventType.INTERIM_TRANSCRIPT,
+            session_id,
+            segment=make_segment("Testing low confidence", 0, 500, is_final=False, confidence=0.78, segment_id="reg-seg-1"),
+            sequence_number=3,
+            timestamp_offset_ms=500,
+        ),
+        make_event(
+            TranscriptEventType.FINAL_TRANSCRIPT,
+            session_id,
+            segment=make_segment("Testing low confidence handling.", 0, 750, is_final=True, confidence=0.45, segment_id="reg-seg-1"),
+            sequence_number=4,
+            timestamp_offset_ms=750,
+        ),
+        make_event(
+            TranscriptEventType.FINAL_TRANSCRIPT,
+            session_id,
+            segment=make_segment("Verified high confidence turn.", 800, 1600, is_final=True, confidence=0.96, segment_id="reg-seg-2"),
+            sequence_number=5,
+            timestamp_offset_ms=1600,
+        ),
+        make_event(TranscriptEventType.SPEECH_ENDED, session_id, sequence_number=6, timestamp_offset_ms=1650),
+    ]
+
+
+def regression_mid_turn_duplicate_and_stale_events(
+    session_id: str = "reg-fixture-dup-stale",
+) -> List[TranscriptEvent]:
+    """Regression fixture: duplicate event IDs, duplicate content, stale interim, and out-of-order final."""
+    seg1 = make_segment("First clean segment.", 0, 1000, is_final=True, confidence=0.95, segment_id="reg-clean-1")
+    seg2 = make_segment("Second out-of-order segment.", 1100, 2000, is_final=True, confidence=0.94, segment_id="reg-clean-2")
+    stale_interim = make_segment("Stale partial", 200, 800, is_final=False, confidence=0.70, segment_id="reg-stale")
+
+    ev_seg2 = make_event(
+        TranscriptEventType.FINAL_TRANSCRIPT,
+        session_id,
+        segment=seg2,
+        sequence_number=1,
+        event_id="reg-ev-seg2",
+    )
+    ev_seg1 = make_event(
+        TranscriptEventType.FINAL_TRANSCRIPT,
+        session_id,
+        segment=seg1,
+        sequence_number=2,
+        event_id="reg-ev-seg1",
+    )
+    # Duplicate event ID of ev_seg1
+    ev_seg1_dup_id = make_event(
+        TranscriptEventType.FINAL_TRANSCRIPT,
+        session_id,
+        segment=seg1,
+        sequence_number=3,
+        event_id="reg-ev-seg1",
+    )
+    # Stale interim arriving after final window [0, 1000] already committed
+    ev_stale = make_event(
+        TranscriptEventType.INTERIM_TRANSCRIPT,
+        session_id,
+        segment=stale_interim,
+        sequence_number=4,
+        event_id="reg-ev-stale",
+    )
+    return [ev_seg2, ev_seg1, ev_seg1_dup_id, ev_stale]

@@ -36,6 +36,14 @@ from src.voice.exceptions import (
     TranscriberTimeoutError,
     VoiceError,
 )
+from src.voice.benchmark import (
+    APPROVED_FIXTURES,
+    AggregatedBenchmarkResult,
+    BenchmarkFixture,
+    BenchmarkRunMetrics,
+    LatencyBenchmarkReport,
+    LatencyBenchmarker,
+)
 from src.voice.event_stream import (
     AudioEvent,
     AudioEventType,
@@ -56,7 +64,21 @@ from src.voice.fixtures import (
     make_segment,
     multi_utterance_events,
     out_of_order_final_events,
+    regression_confidence_and_revision_events,
+    regression_jitter_audio_events,
+    regression_mid_turn_duplicate_and_stale_events,
+    regression_missing_chunk_audio_events,
     single_utterance_events,
+)
+from src.voice.provider_config import (
+    SUPPORTED_PROVIDERS,
+    ProviderSettings,
+)
+from src.voice.logging import (
+    RedactingLoggingFilter,
+    configure_redacted_logging,
+    redact_sensitive_text,
+    redact_value,
 )
 from src.voice.orchestrator import (
     OrchestratorConfig,
@@ -171,10 +193,32 @@ __all__ = [
     "out_of_order_final_events",
     "duplicate_final_events",
     "error_event_stream",
+    "regression_jitter_audio_events",
+    "regression_missing_chunk_audio_events",
+    "regression_confidence_and_revision_events",
+    "regression_mid_turn_duplicate_and_stale_events",
+    # Environment Provider Config (Days 28-29)
+    "SUPPORTED_PROVIDERS",
+    "ProviderSettings",
     # W1 Audio Events & W5 Backend Event Stream (Days 19-20)
     "AudioEventType",
     "AudioEvent",
     "AudioReordererMetrics",
     "AudioStreamReorderer",
     "BackendEventStream",
+    # Latency Benchmark Engine (Days 22-24)
+    "BenchmarkFixture",
+    "APPROVED_FIXTURES",
+    "BenchmarkRunMetrics",
+    "AggregatedBenchmarkResult",
+    "LatencyBenchmarkReport",
+    "LatencyBenchmarker",
+    # Redacted Logging (Days 25-27)
+    "RedactingLoggingFilter",
+    "configure_redacted_logging",
+    "redact_sensitive_text",
+    "redact_value",
 ]
+
+# Ensure privacy-preserving log redaction is enabled on the package logger by default
+configure_redacted_logging("src.voice")

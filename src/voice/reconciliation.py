@@ -358,8 +358,8 @@ class TranscriptReconciler:
         if self._config.deduplicate_by_content and content_key in self._committed_content_keys:
             self._metrics.duplicates_suppressed += 1
             self._metrics.content_duplicates_count += 1
-            logger.debug("Suppressed duplicate content segment at [%d, %d]: '%s'",
-                         segment.start_time_ms, segment.end_time_ms, segment.text)
+            logger.debug("Suppressed duplicate content segment '%s' at [%d, %d] (chars=%d)",
+                         segment.id, segment.start_time_ms, segment.end_time_ms, len(segment.text))
             return None
 
         # Check if segment arrived out-of-order relative to the latest committed segment
@@ -421,10 +421,11 @@ class TranscriptReconciler:
                 self._metrics.stale_interims_count += 1
                 self._metrics.duplicates_suppressed += 1
                 logger.debug(
-                    "Dropped stale interim segment (end: %dms <= finalized: %dms): '%s'",
+                    "Dropped stale interim segment '%s' (end: %dms <= finalized: %dms, chars=%d)",
+                    segment.id,
                     segment.end_time_ms,
                     latest_final_end,
-                    norm_text,
+                    len(norm_text),
                 )
                 return None
 
@@ -433,7 +434,7 @@ class TranscriptReconciler:
             if self._last_emitted_interim_text == norm_text:
                 self._metrics.repeated_interims_count += 1
                 self._metrics.duplicates_suppressed += 1
-                logger.debug("Suppressed repeated interim hypothesis: '%s'", norm_text)
+                logger.debug("Suppressed repeated interim hypothesis '%s' (chars=%d)", segment.id, len(norm_text))
                 return None
 
         # 3. Reconcile overlapping interim boundaries if interim starts before committed speech ends

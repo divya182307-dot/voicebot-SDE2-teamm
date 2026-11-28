@@ -1,0 +1,38 @@
+name: Voicebot STT CI
+
+on:
+  push:
+    branches: [ main, develop, "team/*", sneha-balur ]
+  pull_request:
+    branches: [ main, develop, "team/*" ]
+
+jobs:
+  test-and-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run full offline pytest suite & regression fixtures
+        env:
+          VOICEBOT_STT_PROVIDER: mock
+        run: |
+          python -m pytest -v
+
+      - name: Run latency benchmark smoke check
+        run: |
+          python scripts/benchmark_latency.py --quick --quiet
+
+      - name: Run Week 3 integration demo smoke check
+        run: |
+          python demo.py --fast
