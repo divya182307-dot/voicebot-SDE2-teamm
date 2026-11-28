@@ -574,18 +574,18 @@ class TranscriptionOrchestrator:
             except (asyncio.CancelledError, Exception):
                 pass
 
-        # 3. Stop provider transcriber
+        # 3. Remove event listener before stopping adapter to prevent post-cancel emissions
+        try:
+            self._transcriber.remove_event_listener(self._on_transcriber_event)
+        except Exception:
+            pass
+
+        # 4. Stop provider transcriber
         try:
             if self._transcriber and not self._transcriber.is_closed:
                 await self._transcriber.stop()
         except Exception as stop_exc:
             logger.debug("Non-critical error stopping transcriber during cancel: %s", stop_exc)
-
-        # 4. Remove event listener
-        try:
-            self._transcriber.remove_event_listener(self._on_transcriber_event)
-        except Exception:
-            pass
 
         # 5. Notify all active stream subscribers of cancellation
         for queue in list(self._subscribers):
@@ -890,6 +890,10 @@ class TranscriptionOrchestrator:
 
     def _on_transcriber_event(self, event: TranscriptEvent) -> None:
         """Synchronously receive, reconcile, and dispatch events emitted by the transcriber."""
+        # Post-cancel emission guard (Days 25-27): no segments emitted after cancellation
+        if self._state == OrchestratorState.CANCELLED:
+            return
+
         # Session correlation check (Days 15-16)
         if self._config.enforce_session_id and event.session_id != self._session_id:
             raise SessionMismatchError(

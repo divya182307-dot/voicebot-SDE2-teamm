@@ -136,10 +136,9 @@ def resample_pcm16(
     if total_frames_out == 0:
         return b""
 
-    out_samples = array.array("h")
-
     if channels == 1:
-        # Mono resampling
+        # Pre-allocate output array for high throughput
+        out_samples = array.array("h", [0]) * total_frames_out
         for j in range(total_frames_out):
             src_pos = j / ratio
             idx = int(src_pos)
@@ -150,10 +149,12 @@ def resample_pcm16(
             else:
                 val = samples[min(idx, total_frames_in - 1)]
 
-            out_samples.append(max(-32768, min(32767, val)))
+            out_samples[j] = max(-32768, min(32767, val))
 
     else:
         # Multi-channel / stereo resampling (interleaved L, R, L, R...)
+        total_out_samples = total_frames_out * channels
+        out_samples = array.array("h", [0]) * total_out_samples
         for j in range(total_frames_out):
             src_pos = j / ratio
             idx = int(src_pos)
@@ -168,7 +169,7 @@ def resample_pcm16(
                 else:
                     val = samples[min(curr_idx, len(samples) - 1)]
 
-                out_samples.append(max(-32768, min(32767, val)))
+                out_samples[j * channels + ch] = max(-32768, min(32767, val))
 
     if sys.byteorder != "little":
         out_samples.byteswap()
@@ -201,13 +202,13 @@ def convert_stereo_to_mono(audio_bytes: bytes) -> bytes:
     if sys.byteorder != "little":
         samples.byteswap()
 
-    mono = array.array("h")
     num_frames = len(samples) // 2
+    mono = array.array("h", [0]) * num_frames
     for i in range(num_frames):
         left = samples[i * 2]
         right = samples[i * 2 + 1]
         avg = (left + right) // 2
-        mono.append(max(-32768, min(32767, avg)))
+        mono[i] = max(-32768, min(32767, avg))
 
     if sys.byteorder != "little":
         mono.byteswap()

@@ -28,6 +28,12 @@ if str(PROJECT_ROOT) not in sys.path:
 def main(argv: list[str] | None = None) -> int:
     args = list(argv) if argv is not None else sys.argv[1:]
 
+    # Benchmark flag selector (Days 22-24)
+    if "--benchmark" in args or "--bench" in args:
+        filtered = [a for a in args if a not in ("--benchmark", "--bench")]
+        from scripts.benchmark_latency import main as bench_main
+        return bench_main(filtered)
+
     # Week 2 flag selector
     if "--week2" in args or "--w2" in args:
         filtered = [a for a in args if a not in ("--week2", "--w2")]
