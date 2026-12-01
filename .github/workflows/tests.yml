@@ -35,16 +35,16 @@ jobs:
         env:
           PYTHONPATH: .:projects/sde-2-voicebot:projects/sde-2-voicebot/src
         run: |
-          python -m pytest --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/tests/ -q --ignore=projects/sde-2-voicebot/tests/test_api.py
+          python -m pytest --import-mode=importlib --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/tests/ -q --ignore=projects/sde-2-voicebot/tests/test_api.py
 
       - name: Run SDE-2 API tests
         env:
           PYTHONPATH: .:projects/sde-2-voicebot:projects/sde-2-voicebot/src
         run: |
-          python -m pytest --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/tests/test_api.py -q
+          python -m pytest --import-mode=importlib --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/tests/test_api.py -q
 
       - name: Run Agentic Week 2 tests
         env:
           PYTHONPATH: .:projects/sde-2-voicebot:projects/sde-2-voicebot/src
         run: |
-          python -m pytest --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/agentic_week2/tests/ -q
+          python -m pytest --import-mode=importlib --rootdir=projects/sde-2-voicebot projects/sde-2-voicebot/agentic_week2/tests/ -q
