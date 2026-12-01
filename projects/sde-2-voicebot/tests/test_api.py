@@ -2,6 +2,10 @@
 import json
 import logging
 import threading
+import uvicorn
+import httpx
+import time
+import socket
 from datetime import datetime, timezone, timedelta
 
 from fastapi.testclient import TestClient
@@ -249,61 +253,93 @@ def test_events_are_returned_in_order():
 def test_event_stream_returns_server_sent_events():
     session_id = create_session()
 
-    # Record an event before connecting.
     first_response = client.post(
         f"/sessions/{session_id}/events",
         json={"event_type": "start"}
     )
     assert first_response.status_code == 200
 
-    with client.stream(
-        "GET",
-        f"/sessions/{session_id}/events/stream",
-        timeout=5
-    ) as response:
+    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_socket.bind(("127.0.0.1", 0))
+    server_socket.listen(128)
+    server_socket.setblocking(False)
 
-        assert response.status_code == 200
-        assert response.headers["content-type"].startswith(
-            "text/event-stream"
-        )
+    server = uvicorn.Server(
+        uvicorn.Config(app, log_level="error", lifespan="off")
+    )
 
-        lines = response.iter_lines()
+    server_thread = threading.Thread(
+        target=server.run,
+        kwargs={"sockets": [server_socket]},
+        daemon=True,
+    )
+    server_thread.start()
 
-        # Receive the previously recorded event.
-        received_start = False
-
-        for line in lines:
-            if line == "event: start":
-                received_start = True
+    try:
+        for _ in range(100):
+            if server.started or not server_thread.is_alive():
                 break
+            time.sleep(0.05)
 
-        assert received_start
+        assert server.started, "Local SSE test server did not start"
 
-        # Publish another event while the stream is connected.
-        post_result = {}
+        port = server_socket.getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
 
-        def publish_event():
-            post_result["response"] = client.post(
-                f"/sessions/{session_id}/events",
-                json={"event_type": "pause"}
-            )
+        with httpx.Client(timeout=20) as stream_client:
+            with stream_client.stream(
+                "GET",
+                f"{base_url}/sessions/{session_id}/events/stream",
+            ) as response:
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith(
+                    "text/event-stream"
+                )
 
-        worker = threading.Thread(target=publish_event)
-        worker.start()
+                lines = response.iter_lines()
+                received_start = False
 
-        received_pause = False
+                for line in lines:
+                    if line == "event: start":
+                        received_start = True
+                        break
 
-        for line in lines:
-            if line == "event: pause":
-                received_pause = True
-                break
+                assert received_start
 
-        worker.join(timeout=5)
+                post_result = {}
 
-        assert not worker.is_alive()
-        assert post_result["response"].status_code == 200
-        assert received_pause
+                def publish_event():
+                    try:
+                        with httpx.Client(timeout=5) as publisher:
+                            post_result["response"] = publisher.post(
+                                f"{base_url}/sessions/{session_id}/events",
+                                json={"event_type": "pause"},
+                            )
+                    except Exception as exc:
+                        post_result["error"] = exc
 
+                worker = threading.Thread(target=publish_event)
+                worker.start()
+
+                received_pause = False
+
+                for line in lines:
+                    if line == "event: pause":
+                        received_pause = True
+                        break
+
+                worker.join(timeout=5)
+
+                assert not worker.is_alive()
+                assert "error" not in post_result, post_result.get("error")
+                assert post_result["response"].status_code == 200
+                assert received_pause
+
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+        server_socket.close()
 
 def test_event_history_session_not_found():
     response = client.get("/sessions/invalid-id/events")

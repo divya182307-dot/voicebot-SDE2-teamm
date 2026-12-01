@@ -56,6 +56,11 @@ class TranscriberRateLimitError(TranscriberError):
     pass
 
 
+class TranscriberQuotaExceededError(TranscriberRateLimitError):
+    """Raised when an STT provider usage quota is exceeded."""
+    pass
+
+
 class TranscriberAuthenticationError(TranscriberError):
     """Raised when an STT provider rejects credentials, tokens, or permissions."""
 

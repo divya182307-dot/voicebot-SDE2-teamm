@@ -13,6 +13,7 @@ import pytest
 from src.workflow.schemas import (
     ApprovalStatus,
     RiskLevel,
+    RetryPolicy,
     StepStatus,
     ToolFailureBehavior,
     ToolSpec,
@@ -285,3 +286,82 @@ def test_executor_unregistered_tool_fails_workflow():
     assert executor.current_state == WorkflowState.FAILED
     assert step.status == StepStatus.FAILED
     assert "not registered" in result.error_details["error"]
+
+
+def test_retry_policy_respects_retry_on_exceptions():
+    """Do not retry exceptions excluded by retry_on_exceptions."""
+    class AlwaysFailTool(BaseTool):
+        def __init__(self):
+            super().__init__(ToolSpec(name="always_fail", purpose="Retry filtering test"))
+            self.calls = 0
+
+        def execute(self, arguments):
+            self.calls += 1
+            raise ValueError("Invalid input")
+
+    tool = AlwaysFailTool()
+    registry = ToolRegistry()
+    registry.register(tool)
+    step = WorkflowStep(
+        step_id="retry-test",
+        tool_name="always_fail",
+        description="Test retry exception filtering",
+        retry_policy=RetryPolicy(
+            max_retries=2,
+            backoff_seconds=0,
+            retry_on_exceptions=["TimeoutError"],
+        ),
+    )
+    plan = WorkflowPlan(
+        session_id="retry-session",
+        correlation_id="retry-correlation",
+        title="Retry Exception Filtering Test",
+        steps=[step],
+    )
+    executor = WorkflowExecutor(plan, registry=registry)
+
+    with pytest.raises(ValueError, match="Invalid input"):
+        executor._execute_step_with_timeout_and_retries(step, tool)
+
+    assert tool.calls == 1
+
+def test_retry_policy_retries_allowed_exception():
+    """Retry an exception explicitly allowed by retry_on_exceptions."""
+    class FailsOnceTool(BaseTool):
+        def __init__(self):
+            super().__init__(ToolSpec(name="fails_once", purpose="Allowed retry test"))
+            self.calls = 0
+
+        def execute(self, arguments):
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("Temporary timeout")
+            return "success"
+
+    tool = FailsOnceTool()
+    registry = ToolRegistry()
+    registry.register(tool)
+
+    step = WorkflowStep(
+        step_id="allowed-retry-test",
+        tool_name="fails_once",
+        description="Test allowed retry",
+        is_idempotent=True,
+        retry_policy=RetryPolicy(
+            max_retries=2,
+            backoff_seconds=0,
+            retry_on_exceptions=["TimeoutError"],
+        ),
+    )
+    plan = WorkflowPlan(
+        session_id="allowed-retry-session",
+        correlation_id="allowed-retry-correlation",
+        title="Allowed Retry Test",
+        steps=[step],
+    )
+    executor = WorkflowExecutor(plan, registry=registry)
+
+    result = executor._execute_step_with_timeout_and_retries(step, tool)
+
+    assert result == "success"
+    assert tool.calls == 2
