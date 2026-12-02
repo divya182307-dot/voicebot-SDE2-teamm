@@ -40,6 +40,7 @@ from app.vision.synthetic_frames import (
     SyntheticScenario,
 )
 from app.prompts.registry import default_prompt_registry
+from app.prompt_injection import is_prompt_injection
 from app.reasoning.mock_engine import DeterministicMockReasoningEngine
 
 
@@ -90,6 +91,9 @@ def run_reasoning(request: ReasoningRequest):
     """
     Executes live deterministic reasoning on the validated ReasoningRequest.
     """
+    if is_prompt_injection(request.user_query):
+        raise HTTPException(status_code=400, detail="Prompt injection detected")
+
     try:
         result = engine.reason(request)
         return result

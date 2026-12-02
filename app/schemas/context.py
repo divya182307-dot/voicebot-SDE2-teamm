@@ -136,6 +136,11 @@ class ScreenContext(BaseModel):
         le=1.0,
         description="Mean confidence level of OCR extraction. Units: normalized confidence score [0.0, 1.0]."
     )
+    visual_elements_summary: Optional[str] = Field(
+        default=None,
+        max_length=10000,
+        description="High-level semantic summary of visible UI widgets and content."
+    )
     contains_sensitive_data: bool = Field(
         default=False,
         description="Flag indicating whether sensitive/PII data was detected or masked (FR-VISION-006, PRD Section 19)."
@@ -175,6 +180,12 @@ class ContextItem(BaseModel):
     source: Optional[SourceReference] = Field(
         default=None,
         description="Attribution and provenance linking this context item back to its origin."
+    )
+    priority: int = Field(
+        default=5,
+        ge=0,
+        le=10,
+        description="Weighting priority (0-10, default 5). Units: priority rank."
     )
     relevance_score: float = Field(
         default=1.0,

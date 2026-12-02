@@ -195,7 +195,7 @@ async def run_stage_2_revisions_and_finalization(fast: bool = False) -> Dict[str
     for ev in orch.events_history:
         seg = ev.segment
         if ev.event_type == TranscriptEventType.INTERIM_TRANSCRIPT and seg:
-            rev_no = (seg.words[0].metadata or {}).get("revision", 1) if seg.words else 1
+            rev_no = (ev.metadata or {}).get("revision", 1)
             revisions_seen += 1
             print(f"    [INTERIM REV #{rev_no:<2}] text=\"{seg.text}\" (conf={seg.confidence:.2f})")
         elif ev.event_type == TranscriptEventType.FINAL_TRANSCRIPT and seg:

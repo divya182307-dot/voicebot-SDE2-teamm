@@ -2,10 +2,7 @@
 import json
 import logging
 import threading
-import uvicorn
-import httpx
 import time
-import socket
 from datetime import datetime, timezone, timedelta
 
 from fastapi.testclient import TestClient
@@ -15,13 +12,20 @@ from app.main import (
     idempotency_store,
     event_history,
     event_subscribers,
+    idempotency_lock,
     JSONFormatter,
 )
 from app.repository import session_repository
 from app.config import settings, load_settings
 
 
-client = TestClient(app)
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def configure_authenticated_client(authenticated_client):
+    global client
+    client = authenticated_client
 
 
 def setup_function():
@@ -250,6 +254,7 @@ def test_events_are_returned_in_order():
     ] == [1, 2, 3]
 
 
+# Corrected SSE test: historical events and bounded streaming.
 def test_event_stream_returns_server_sent_events():
     session_id = create_session()
 
@@ -259,87 +264,165 @@ def test_event_stream_returns_server_sent_events():
     )
     assert first_response.status_code == 200
 
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server_socket.bind(("127.0.0.1", 0))
-    server_socket.listen(128)
-    server_socket.setblocking(False)
-
-    server = uvicorn.Server(
-        uvicorn.Config(app, log_level="error", lifespan="off")
+    second_response = client.post(
+        f"/sessions/{session_id}/events",
+        json={"event_type": "pause"}
     )
+    assert second_response.status_code == 200
 
-    server_thread = threading.Thread(
-        target=server.run,
-        kwargs={"sockets": [server_socket]},
-        daemon=True,
+    with client.stream(
+        "GET",
+        f"/sessions/{session_id}/events/stream",
+        params={
+            "max_events": 2,
+            "timeout": 5
+        }
+    ) as response:
+
+        assert response.status_code == 200
+
+        assert response.headers["content-type"].startswith(
+            "text/event-stream"
+        )
+
+        lines = list(response.iter_lines())
+
+        event_lines = [
+            line for line in lines
+            if line.startswith("event: ")
+        ]
+
+        assert event_lines == [
+            "event: start",
+            "event: pause"
+        ]
+
+        assert "id: 1" in lines
+        assert "id: 2" in lines
+
+        data_lines = [
+            line for line in lines
+            if line.startswith("data: ")
+        ]
+
+        assert len(data_lines) == 2
+
+        first_event = json.loads(data_lines[0][6:])
+        second_event = json.loads(data_lines[1][6:])
+
+        assert first_event["event_type"] == "start"
+        assert second_event["event_type"] == "pause"
+
+        assert first_event["session_id"] == session_id
+        assert second_event["session_id"] == session_id
+
+    assert session_id not in event_subscribers
+
+
+# Verify events published while the stream is connected.
+def test_event_stream_receives_live_events():
+    session_id = create_session()
+
+    response = client.post(
+        f"/sessions/{session_id}/events",
+        json={"event_type": "start"}
     )
-    server_thread.start()
+    assert response.status_code == 200
 
-    try:
-        for _ in range(100):
-            if server.started or not server_thread.is_alive():
-                break
-            time.sleep(0.05)
+    post_result = {}
 
-        assert server.started, "Local SSE test server did not start"
+    def publish_event():
+        deadline = time.monotonic() + 5
 
-        port = server_socket.getsockname()[1]
-        base_url = f"http://127.0.0.1:{port}"
-
-        with httpx.Client(timeout=20) as stream_client:
-            with stream_client.stream(
-                "GET",
-                f"{base_url}/sessions/{session_id}/events/stream",
-            ) as response:
-                assert response.status_code == 200
-                assert response.headers["content-type"].startswith(
-                    "text/event-stream"
+        # Wait until the SSE subscriber is registered.
+        while time.monotonic() < deadline:
+            with idempotency_lock:
+                connected = bool(
+                    event_subscribers.get(session_id)
                 )
 
-                lines = response.iter_lines()
-                received_start = False
+            if connected:
+                break
 
-                for line in lines:
-                    if line == "event: start":
-                        received_start = True
-                        break
+            time.sleep(0.01)
 
-                assert received_start
+        else:
+            post_result["error"] = (
+                "SSE subscriber was not registered"
+            )
+            return
 
-                post_result = {}
+        try:
+            with TestClient(app, headers=dict(client.headers)) as publisher_client:
+                post_result["response"] = publisher_client.post(
+                    f"/sessions/{session_id}/events",
+                    json={"event_type": "pause"}
+                )
+        except Exception as exc:
+            post_result["error"] = str(exc)
 
-                def publish_event():
-                    try:
-                        with httpx.Client(timeout=5) as publisher:
-                            post_result["response"] = publisher.post(
-                                f"{base_url}/sessions/{session_id}/events",
-                                json={"event_type": "pause"},
-                            )
-                    except Exception as exc:
-                        post_result["error"] = exc
+    worker = threading.Thread(
+        target=publish_event,
+        daemon=True
+    )
 
-                worker = threading.Thread(target=publish_event)
-                worker.start()
+    worker.start()
 
-                received_pause = False
+    try:
+        with client.stream(
+            "GET",
+            f"/sessions/{session_id}/events/stream",
+            params={
+                "max_events": 2,
+                "timeout": 10
+            }
+        ) as response:
 
-                for line in lines:
-                    if line == "event: pause":
-                        received_pause = True
-                        break
+            assert response.status_code == 200
 
-                worker.join(timeout=5)
-
-                assert not worker.is_alive()
-                assert "error" not in post_result, post_result.get("error")
-                assert post_result["response"].status_code == 200
-                assert received_pause
+            lines = list(response.iter_lines())
 
     finally:
-        server.should_exit = True
-        server_thread.join(timeout=5)
-        server_socket.close()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert "error" not in post_result, post_result.get("error")
+    assert "response" in post_result
+    assert post_result["response"].status_code == 200
+
+    event_lines = [
+        line for line in lines
+        if line.startswith("event: ")
+    ]
+
+    assert event_lines == [
+        "event: start",
+        "event: pause"
+    ]
+
+    assert session_id not in event_subscribers
+
+
+# Verify that an idle stream closes after its timeout.
+def test_event_stream_timeout():
+    session_id = create_session()
+
+    with client.stream(
+        "GET",
+        f"/sessions/{session_id}/events/stream",
+        params={"timeout": 0.2}
+    ) as response:
+
+        assert response.status_code == 200
+
+        lines = list(response.iter_lines())
+
+        assert not any(
+            line.startswith("event: ")
+            for line in lines
+        )
+
+    assert session_id not in event_subscribers
 
 def test_event_history_session_not_found():
     response = client.get("/sessions/invalid-id/events")
@@ -459,3 +542,30 @@ def test_oversized_body_with_incorrect_content_length_is_rejected():
     assert response.json()["code"] == "PAYLOAD_TOO_LARGE"
     assert response.json()["correlation_id"]
     assert response.headers.get("X-Correlation-ID")
+
+
+def test_ui_workflow_event_publishes_and_streams_over_sse():
+    session_id = create_session()
+
+    workflow_payload = [{"id": "audio", "label": "Capture audio", "status": "active"}]
+    post_res = client.post(
+        f"/sessions/{session_id}/events",
+        json={"type": "workflow", "payload": workflow_payload},
+    )
+    assert post_res.status_code == 200
+    body = post_res.json()
+    assert body["event"]["type"] == "workflow"
+    assert body["event"]["payload"] == workflow_payload
+
+    with client.stream(
+        "GET",
+        f"/sessions/{session_id}/events/stream",
+        params={"max_events": 1, "timeout": 2},
+    ) as sse_res:
+        assert sse_res.status_code == 200
+        lines = list(sse_res.iter_lines())
+        assert "event: workflow" in lines
+        data_line = next(line for line in lines if line.startswith("data: "))
+        record = json.loads(data_line[6:])
+        assert record["event_type"] == "workflow"
+        assert record["payload"] == workflow_payload

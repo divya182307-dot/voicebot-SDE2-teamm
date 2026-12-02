@@ -34,6 +34,13 @@ class CaptureNotAuthorizedException(ScreenCaptureDisabledException):
     pass
 
 
+class ConsentWithdrawnException(CaptureNotAuthorizedException):
+    """
+    Raised when screen capture is attempted after consent has been explicitly withdrawn.
+    """
+    pass
+
+
 class SamplingLimitExceededException(RuntimeError):
     """
     Raised when screen capture requests exceed sampling rate or interval limits.
@@ -179,6 +186,7 @@ class OptInCaptureAdapter:
 
         # Privacy state: Strictly disabled by default (opt-in)
         self._opt_in: bool = False
+        self._consent_withdrawn: bool = False
         self._consent_token: Optional[str] = None
         self._consent_timestamp: Optional[datetime] = None
 
@@ -209,16 +217,26 @@ class OptInCaptureAdapter:
         Explicitly opts in to screen capture with user consent (FR-VISION-001).
         """
         self._opt_in = True
+        self._consent_withdrawn = False
         self._consent_token = consent_token or f"consent-{DEFAULT_FIXED_UID}"
         self._consent_timestamp = datetime.now(timezone.utc)
+
+    def withdraw_consent(self) -> None:
+        """
+        Immediately withdraws consent, revokes capture authorization,
+        purges stored sample timestamps, and sets consent_withdrawn flag.
+        """
+        self._opt_in = False
+        self._consent_withdrawn = True
+        self._consent_token = None
+        self._consent_timestamp = None
+        self._sample_timestamps.clear()
 
     def opt_out(self) -> None:
         """
         Revokes screen capture authorization immediately.
         """
-        self._opt_in = False
-        self._consent_token = None
-        self._consent_timestamp = None
+        self.withdraw_consent()
 
     @contextmanager
     def authorized_session(self, consent_token: Optional[str] = None) -> Generator[None, None, None]:
@@ -294,7 +312,11 @@ class OptInCaptureAdapter:
         2. Sampling rate limits (raises SamplingLimitExceededException if called too frequently).
         3. Size & resolution limits (raises CaptureSizeLimitExceededException or scales down).
         """
-        # Step 1: Privacy Check (Opt-in Required)
+        # Step 1: Privacy Check (Opt-in & Consent Withdrawal Required)
+        if getattr(self, "_consent_withdrawn", False):
+            raise ConsentWithdrawnException(
+                "Screen capture not authorized: User has explicitly withdrawn consent."
+            )
         if not self._opt_in:
             raise CaptureNotAuthorizedException(
                 "Screen capture is strictly disabled by default (opt-in required). "

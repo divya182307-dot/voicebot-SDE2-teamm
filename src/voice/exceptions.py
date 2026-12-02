@@ -57,7 +57,8 @@ class TranscriberRateLimitError(TranscriberError):
 
 
 class TranscriberQuotaExceededError(TranscriberRateLimitError):
-    """Raised when an STT provider usage quota is exceeded."""
+    """Raised when an STT provider account quota is exhausted (e.g. monthly minutes or API units)."""
+
     pass
 
 

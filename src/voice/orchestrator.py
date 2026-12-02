@@ -269,6 +269,8 @@ class TranscriptionOrchestrator:
         else:
             acc_cfg = self._config.accumulator_config or AccumulatorConfig(
                 enforce_session_id=self._config.enforce_session_id,
+                confidence_threshold=self._config.confidence_threshold,
+                filter_low_confidence=(self._config.low_confidence_action == "filter"),
             )
             self._accumulator = SegmentAccumulator(
                 session_id=self._session_id,
@@ -281,6 +283,8 @@ class TranscriptionOrchestrator:
         else:
             rec_cfg = self._config.reconciliation_config or ReconciliationConfig(
                 enforce_session_id=self._config.enforce_session_id,
+                confidence_threshold=self._config.confidence_threshold,
+                low_confidence_action=self._config.low_confidence_action,
             )
             self._reconciler = TranscriptReconciler(
                 session_id=self._session_id,
@@ -902,6 +906,12 @@ class TranscriptionOrchestrator:
             self._metrics.out_of_order_resolved = rec_metrics.out_of_order_resolved
             self._metrics.stale_interims_suppressed = rec_metrics.stale_interims_count
             self._metrics.repeated_interims_suppressed = rec_metrics.repeated_interims_count
+            self._metrics.interim_revisions_emitted = rec_metrics.interim_revisions_count
+            self._metrics.finalizations_emitted = rec_metrics.finalizations_count
+            self._metrics.low_confidence_segments_detected = (
+                rec_metrics.low_confidence_tagged_count + rec_metrics.low_confidence_suppressed_count
+            )
+            self._metrics.low_confidence_segments_suppressed = rec_metrics.low_confidence_suppressed_count
 
             # If event was filtered (e.g. duplicate or stale interim), drop it cleanly
             if reconciled_event is None:
@@ -921,11 +931,8 @@ class TranscriptionOrchestrator:
         # 4. Update telemetry metrics
         if event.event_type == TranscriptEventType.SPEECH_STARTED:
             self._metrics.speech_turns_detected += 1
-        elif event.event_type == TranscriptEventType.INTERIM_TRANSCRIPT:
-            self._metrics.interim_revisions_emitted += 1
         elif event.event_type == TranscriptEventType.FINAL_TRANSCRIPT:
             self._metrics.final_segments_count += 1
-            self._metrics.finalizations_emitted += 1
 
         # 5. Broadcast to async stream subscribers
         for sub_queue in list(self._subscribers):
