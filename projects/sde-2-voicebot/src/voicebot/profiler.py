@@ -374,7 +374,11 @@ class AudioPipelineProfiler:
         if self.enable_memory_tracking and tracemalloc.is_tracing():
             curr_bytes, peak_bytes = tracemalloc.get_traced_memory()
             peak_bytes = max(peak_bytes, self._peak_memory_bytes)
-            baseline_bytes = self._baseline_memory_bytes or curr_bytes
+            baseline_bytes = (
+                self._baseline_memory_bytes
+                if self._baseline_memory_bytes is not None
+                else curr_bytes
+            )
 
             baseline_kb = baseline_bytes / 1024.0
             peak_kb = peak_bytes / 1024.0

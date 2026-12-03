@@ -272,5 +272,5 @@ Before releasing the audio module to production or QA:
 - [x] Run full test suite: `python -m pytest projects/sde-2-voicebot/tests/ -v` (assert 230+ tests pass).
 - [x] Run stress tests: `python -m pytest projects/sde-2-voicebot/tests/test_stress_and_recovery.py -v`.
 - [x] Run regression fixtures: `python -m pytest projects/sde-2-voicebot/tests/test_troubleshooting_regressions.py -v`.
-- [x] Verify zero disk writes: `python -m pytest projects/sde-2-voicebot/tests/test_profiling_and_privacy.py -k test_zero_disk_writes_during_active_pipeline`.
+- [x] Verify zero disk writes: `python -m pytest projects/sde-2-voicebot/tests/test_profiling_and_privacy.py -k test_isolated_environment_zero_disk_writes_with_open_hook`.
 - [x] Verify visible capture indicators operate in all states (`RECORDING`, `PAUSED`, `RECONNECTING`, `CANCELLED`).

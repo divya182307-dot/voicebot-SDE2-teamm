@@ -22,12 +22,12 @@ python -m venv venv
 .\venv\Scripts\Activate.ps1
 
 # 3. Install test dependencies
-pip install pytest pytest-asyncio
+pip install pytest pytest-asyncio pydantic
 
 # 4. Set PYTHONPATH to include the project package source and repository root
 $env:PYTHONPATH = "projects/sde-2-voicebot/src;."
 
-# 5. Run the complete test suite (246 tests, 100% passing)
+# 5. Run the complete test suite (251 tests, 100% passing)
 python -m pytest projects/sde-2-voicebot/tests/ -v
 ```
 
@@ -238,35 +238,38 @@ All audio streaming, VAD, normalization, and STT bridge components run **100% de
   - *Known Limitation:* Low-level external C extensions or direct OS kernel system calls that bypass Python's runtime (e.g., raw POSIX/Win32 `CreateFile` / `write()` syscalls) are not captured by Python-level hooks. Within the Python audio engine boundaries, zero audio persistence is strictly guaranteed.
 
 ### 19. Measured Profiling Benchmark Results (Actual Machine Metrics)
+Full benchmark methodology and endurance thresholds are recorded in [`docs/PROFILING_REPORT.md`](docs/PROFILING_REPORT.md).
+
 ```text
 ==========================================================================
   Audio Pipeline Profiling & Hardening Report (Days 22-24)
 ==========================================================================
-  Total Chunks:       200 chunks (4.00s simulated speech)
-  Throughput:         416.5 chunks/sec (8.33x faster than real-time: 416.5 ÷ 50 cps)
-  Wall Time:          480.15 ms
-  Profiler Overhead:  103.7 ns/op
+  Total Chunks:       200
+  Throughput:         609.4 chunks/sec
+  Wall Time:          328.17 ms
+  Profiler Overhead:  55.0 ns/op
 --------------------------------------------------------------------------
   Latency Distribution (Per-Chunk Processing):
-    Average:          1.8009 ms
-    Median (p50):     2.3048 ms
-    95th Percentile:  3.7386 ms
-    99th Percentile:  4.7184 ms
-    Minimum:          0.2754 ms
-    Maximum:          4.9215 ms
+    Average:          1.2224 ms
+    Median (p50):     1.6089 ms
+    95th Percentile:  2.4374 ms
+    99th Percentile:  2.9553 ms
+    Minimum:          0.1962 ms
+    Maximum:          3.2149 ms
 --------------------------------------------------------------------------
   Stage Breakdown (Average Latency):
-    buffer              : 0.0065 ms (  0.4%) [p95: 0.0138 ms]
-    event_processor     : 1.0092 ms ( 56.0%) [p95: 2.3363 ms]
-    normalizer          : 0.4636 ms ( 25.7%) [p95: 0.9060 ms]
-    stt_bridge          : 0.0333 ms (  1.8%) [p95: 0.0706 ms]
-    vad                 : 0.2512 ms ( 13.9%) [p95: 0.4789 ms]
+    buffer              : 0.0035 ms (  0.3%) [p95: 0.0075 ms]
+    event_processor     : 0.6653 ms ( 54.4%) [p95: 1.1852 ms]
+    normalizer          : 0.3359 ms ( 27.5%) [p95: 0.8965 ms]
+    stt_bridge          : 0.0215 ms (  1.8%) [p95: 0.0434 ms]
+    vad                 : 0.1688 ms ( 13.8%) [p95: 0.2513 ms]
 --------------------------------------------------------------------------
   Memory Footprint (Heap Allocations via tracemalloc):
     Baseline Memory:  61.30 KB (after 30 warmup chunks)
-    Current Memory:   99.59 KB
-    Peak Memory:      145.62 KB
-    Net Growth:       +38.29 KB
+    Current Memory:   99.50 KB
+    Peak Memory:      145.56 KB
+    Net Growth:       +38.20 KB
+    Growth Rate:      0.1910 KB/chunk
     Leak Check:       PASSED (No leak detected)
 --------------------------------------------------------------------------
   Privacy & Disk Persistence Check:
@@ -395,8 +398,8 @@ python -m pytest projects/sde-2-voicebot/tests/test_normalizer.py projects/sde-2
 
 ### Week 1 Tests (66 Tests):
 - **`test_schemas.py` (24 tests):** Format initialization, boundary values, channel/sample-rate validation, immutability, and docstring checks.
-- **`test_mock_microphone.py` (14 tests):** Chunk count, monotonic sequencing, drift-free timestamps, determinism, and backward-compatible positional constructor.
-- **`test_chunker.py` (12 tests):** Buffer and stream chunking, partial tail chunks, timing validation on empty streams, and convenience functions.
+- **`test_mock_microphone.py` (15 tests):** Chunk count, monotonic sequencing, drift-free timestamps, determinism, and backward-compatible positional constructor.
+- **`test_chunker.py` (11 tests):** Buffer and stream chunking, partial tail chunks, timing validation on empty streams, and convenience functions.
 - **`test_chunk_validation.py` (16 tests):** Valid happy paths across 8kHz to 48kHz, empty buffer rejection, invalid types, corrupt/misaligned frame detection, and CLI demo execution.
 
 ### Week 2 Tests (97 Tests):
@@ -408,7 +411,7 @@ python -m pytest projects/sde-2-voicebot/tests/test_normalizer.py projects/sde-2
 
 ### Week 3 Tests (40 Tests):
 - **`test_normalizer.py` (11 tests):** PCM scaling across 8/16/24/32-bit audio formats, gain limits (24 dB), clipping metrics, zero-division protection, byte length and alignment preservation.
-- **`test_events.py` (10 tests):** Typed event contracts (`SpeechStartedEvent`, `AudioFrameEvent`, `SpeechEndedEvent`), immutability, pre-roll lookback FIFO buffer, lossless speech onset, and monotonic sequencing.
+- **`test_events.py` (9 tests):** Typed event contracts (`SpeechStartedEvent`, `AudioFrameEvent`, `SpeechEndedEvent`), immutability, pre-roll lookback FIFO buffer, lossless speech onset, and monotonic sequencing.
 - **`test_device_recovery.py` (10 tests):** Mid-stream device-loss detection, auto-reconnection to fallback device, permission handling on recovery, explicit cancellation (`cancel()`) with buffer release.
 - **`test_transcription_integration.py` (10 tests):** Full end-to-end mock transcription, strict event ordering (`SPEECH_STARTED` $\to$ `FINAL_TRANSCRIPT` $\to$ `SPEECH_ENDED`), sequence gap detection telemetry, correlation ID preservation, silence suppression, and false click rejection.
 
@@ -418,4 +421,6 @@ python -m pytest projects/sde-2-voicebot/tests/test_normalizer.py projects/sde-2
 - **`test_troubleshooting_regressions.py` (16 tests - Days 28–29):** Regression fixtures validating all documented failure scenarios in `docs/DEVICE_TROUBLESHOOTING.md`: empty device lists, unknown device ID lookup, schema validation bounds, initial `DENIED` refusal, `PROMPT` auto-requesting, mid-stream permission revocation, mid-stream disconnect auto-recovery to fallback with preserved `session_id`, device loss exhaustion, buffer 80% watermark backpressure signaling, `DROP_OLDEST` / `DROP_NEWEST` / `REJECT_NEW` policy enforcement, corrupted frame alignment rejection, digital silence zero-division safety, full-scale clipping safety, and barge-in cancellation memory release.
 - **`test_release_gate.py` (5 tests - Day 30):** Automated release gate verification: Scenario A happy path normal voicebot pipeline with transcript verification, Scenario B mid-stream disconnect auto-recovery with fallback default mic, Scenario B barge-in cancellation memory release, privacy zero-disk-write invariance, and `--demo-release` zero exit code execution.
 
-**Grand Total:** **251 / 251 PASSED (188 subtests passed, 0 failures, 0 errors in ~9.57s - 100% Success)**
+**CI Workflow:** Automated via [`.github/workflows/audio-vad-ci.yml`](.github/workflows/audio-vad-ci.yml) on `push` and `pull_request` (runs full `251`-test suite, explicit Week 4 stress/regression/profiling/release-gate jobs, and CLI release/profiling checks).
+
+**Grand Total:** **251 / 251 PASSED (188 subtests passed, 0 failures, 0 errors - 100% Success)**

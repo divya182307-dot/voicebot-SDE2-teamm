@@ -357,7 +357,7 @@ def run_profile_demo(args: argparse.Namespace) -> int:
     print(f"  Benchmark Chunks: {chunk_count} chunks ({chunk_count * duration_ms / 1000.0:.2f}s simulated audio)")
     print(f"  Audio Format:     {sample_rate} Hz, 1 channel, 16-bit linear PCM ({frames_per_chunk} frames/chunk)")
     print(f"  Initial State:    {get_capture_indicator('IDLE')}")
-    print(f"  Streaming State:  {get_capture_indicator('RECORDING', is_speech=True)}")
+    print(f"  Streaming State:  {get_capture_indicator('RECORDING', is_speech=False)}")
     print("-" * 76)
     print("Benchmarking audio chunk pipeline (Normalizer -> VAD -> Buffer -> Events -> STT)...")
 
@@ -482,9 +482,9 @@ def run_release_demo(args: argparse.Namespace) -> int:
             norm_chunk = normalizer_a.normalize_chunk(chunk)
             buffer_a.push(norm_chunk)
             events = processor_a.process_chunk(norm_chunk)
-            vad_res = vad_a.process_chunk(norm_chunk)
+            rms_score = vad_a.calculate_rms(norm_chunk)
 
-            badge = get_capture_indicator("RECORDING", is_speech=vad_res.is_speech, energy=vad_res.energy_score)
+            badge = get_capture_indicator("RECORDING", is_speech=processor_a.is_in_speech, energy=rms_score)
 
             for ev in events:
                 vad_label = "SPEECH [ON]" if ev.event_type != EventType.SPEECH_ENDED else "SILENCE [OFF]"
@@ -540,7 +540,7 @@ def run_release_demo(args: argparse.Namespace) -> int:
     session_id_b = controller_b.session_id
     print("1. Capture Started on Primary Device:")
     print(f"   Selected Device:  {adapter_b.get_selected_device().name} [{adapter_b.get_selected_device().device_id}]")
-    print(f"   State & Indicator:{get_capture_indicator(controller_b.state, is_speech=True)}")
+    print(f"   State & Indicator:{get_capture_indicator(controller_b.state, is_speech=False)}")
     print(f"   Session ID:       {session_id_b}")
 
     # Stream 2 chunks on primary device
@@ -562,7 +562,7 @@ def run_release_demo(args: argparse.Namespace) -> int:
     print(f"   Auto-Reconnect:   {'SUCCESSFUL [OK]' if reconnected else 'FAILED'}")
     print(f"   Active Device:    {adapter_b.get_selected_device().name} [{adapter_b.get_selected_device().device_id}]")
     print(f"   Session ID:       {controller_b.session_id} (Preserved: {controller_b.session_id == session_id_b})")
-    print(f"   Resumed Badge:    {get_capture_indicator(controller_b.state, is_speech=True)}")
+    print(f"   Resumed Badge:    {get_capture_indicator(controller_b.state, is_speech=False)}")
 
     # Push 3 more chunks into buffer
     for i in range(2, 5):

@@ -1,0 +1,54 @@
+name: Audio & VAD CI (Weeks 1-4)
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - "feature/**"
+      - "siri-gr*"
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+jobs:
+  audio-vad-release-gate:
+    name: Test, Stress, Regression & Release Gate
+    runs-on: ubuntu-latest
+
+    env:
+      PYTHONPATH: projects/sde-2-voicebot/src:.
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pytest-asyncio pydantic
+
+      - name: Run full Weeks 1-4 test suite (251 tests)
+        run: python -m pytest projects/sde-2-voicebot/tests/ -v
+
+      - name: Run Week 4 profiling and zero-disk privacy tests
+        run: python -m pytest projects/sde-2-voicebot/tests/test_profiling_and_privacy.py -v
+
+      - name: Run Week 4 stress and recovery tests
+        run: python -m pytest projects/sde-2-voicebot/tests/test_stress_and_recovery.py -v
+
+      - name: Run Week 4 device troubleshooting regression tests
+        run: python -m pytest projects/sde-2-voicebot/tests/test_troubleshooting_regressions.py -v
+
+      - name: Run Day 30 release gate tests and CLI demos
+        run: |
+          python -m pytest projects/sde-2-voicebot/tests/test_release_gate.py -v
+          python projects/sde-2-voicebot/src/voicebot/cli.py --demo-release
+          python projects/sde-2-voicebot/src/voicebot/cli.py --profile --profile-chunks 200
