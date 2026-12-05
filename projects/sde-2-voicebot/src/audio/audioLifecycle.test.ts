@@ -13,8 +13,11 @@ describe("AudioLifecycle", () => {
     pause: ReturnType<typeof vi.fn>;
     resume: ReturnType<typeof vi.fn>;
     stop: ReturnType<typeof vi.fn>;
+    addEventListener: ReturnType<typeof vi.fn>;
     state: "inactive" | "recording" | "paused";
+    mimeType: string;
     ondataavailable: ((event: BlobEvent) => void) | null;
+    stopListeners: Array<() => void>;
   };
 
   beforeEach(() => {
@@ -40,9 +43,24 @@ describe("AudioLifecycle", () => {
       }),
       stop: vi.fn(function (this: typeof mockRecorder) {
         this.state = "inactive";
+        for (const listener of this.stopListeners) {
+          listener();
+        }
+        this.stopListeners = [];
+      }),
+      addEventListener: vi.fn(function (
+        this: typeof mockRecorder,
+        event: string,
+        listener: () => void,
+      ) {
+        if (event === "stop") {
+          this.stopListeners.push(listener);
+        }
       }),
       state: "inactive",
+      mimeType: "audio/webm",
       ondataavailable: null,
+      stopListeners: [],
     };
 
     vi.stubGlobal("MediaRecorder", vi.fn(function () {
@@ -159,5 +177,36 @@ describe("AudioLifecycle", () => {
 
     expect(audio.status).toBe("idle");
     expect(mockRecorder.resume).not.toHaveBeenCalled();
+  });
+
+  it("should stop active recording via stopAndGetBlob and return collected audio blob", async () => {
+    await audio.start();
+
+    const chunk = new Blob(["recorded-webm-bytes"], { type: "audio/webm" });
+    mockRecorder.stop.mockImplementationOnce(function (this: typeof mockRecorder) {
+      this.ondataavailable?.({ data: chunk } as BlobEvent);
+      this.state = "inactive";
+      for (const listener of this.stopListeners) {
+        listener();
+      }
+      this.stopListeners = [];
+    });
+
+    const resultBlob = await audio.stopAndGetBlob();
+
+    expect(audio.status).toBe("stopped");
+    expect(mockTrack.stop).toHaveBeenCalled();
+    expect(resultBlob.type).toBe("audio/webm");
+    expect(resultBlob.size).toBe(chunk.size);
+  });
+
+  it("should release microphone tracks if MediaRecorder throws during start", async () => {
+    vi.stubGlobal("MediaRecorder", vi.fn(function () {
+      throw new Error("Unsupported MediaRecorder");
+    }));
+
+    await expect(audio.start()).rejects.toThrow("Unsupported MediaRecorder");
+    expect(mockTrack.stop).toHaveBeenCalled();
+    expect(audio.status).toBe("idle");
   });
 });

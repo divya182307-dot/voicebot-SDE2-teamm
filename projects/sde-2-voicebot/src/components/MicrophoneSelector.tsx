@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getAudioInputDevices,
   requestMicrophonePermission,
@@ -7,12 +7,23 @@ import {
   type AudioInputDevice,
 } from "../audio/deviceAdapter";
 
-export default function MicrophoneSelector() {
+interface MicrophoneSelectorProps {
+  onDeviceChange?: (deviceId: string) => void;
+}
+
+export default function MicrophoneSelector({
+  onDeviceChange,
+}: MicrophoneSelectorProps = {}) {
   const [devices, setDevices] = useState<AudioInputDevice[]>([]);
   const [selectedDevice, setSelectedDevice] = useState("");
   const [status, setStatus] = useState("Not requested");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const onDeviceChangeRef = useRef(onDeviceChange);
+
+  useEffect(() => {
+    onDeviceChangeRef.current = onDeviceChange;
+  }, [onDeviceChange]);
 
   useEffect(() => {
     let mounted = true;
@@ -23,9 +34,9 @@ export default function MicrophoneSelector() {
 
         if (mounted) {
           setDevices(availableDevices);
-          setSelectedDevice(
-            availableDevices[0]?.deviceId ?? ""
-          );
+          const initialDeviceId = availableDevices[0]?.deviceId ?? "";
+          setSelectedDevice(initialDeviceId);
+          onDeviceChangeRef.current?.(initialDeviceId);
         }
       } catch (error) {
         if (mounted) {
@@ -62,6 +73,10 @@ export default function MicrophoneSelector() {
 
       const availableDevices = await getAudioInputDevices();
       setDevices(availableDevices);
+      if (!selectedDevice && availableDevices[0]?.deviceId) {
+        setSelectedDevice(availableDevices[0].deviceId);
+        onDeviceChange?.(availableDevices[0].deviceId);
+      }
     } catch (error) {
       setStatus("Permission Denied or Unavailable");
       setMessage(
@@ -85,9 +100,10 @@ export default function MicrophoneSelector() {
       <select
         id="microphone-device"
         value={selectedDevice}
-        onChange={(event) =>
-          setSelectedDevice(event.target.value)
-        }
+        onChange={(event) => {
+          setSelectedDevice(event.target.value);
+          onDeviceChange?.(event.target.value);
+        }}
       >
         {devices.length === 0 && (
           <option value="">No microphones found</option>

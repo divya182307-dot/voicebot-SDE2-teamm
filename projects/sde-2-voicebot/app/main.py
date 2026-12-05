@@ -1,6 +1,8 @@
 
+import io
 import uuid
 import json
+import wave
 import logging
 import asyncio
 from threading import Lock
@@ -16,9 +18,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app import middleware
 from app.config import settings
 from app.errors import create_error
+from app.gateways.transcription_gateway import TranscriptionGateway
 from app.middleware import RequestIDMiddleware
 from app.repository import session_repository
 from app.sessions import SessionState
+from src.voice.exceptions import TranscriberError
 
 
 # Structured JSON logging
@@ -70,7 +74,141 @@ event_history = {}
 # Each subscriber contains its event loop and asyncio queue.
 event_subscribers = {}
 
+# Active unfinalized streaming transcribers and per-session audio locks.
+active_transcribers: dict[str, dict[str, Any]] = {}
+session_audio_locks: dict[str, asyncio.Lock] = {}
+
+TERMINAL_AUDIO_STATES = {
+    SessionState.STOPPING,
+    SessionState.COMPLETED,
+    SessionState.FAILED,
+    SessionState.EXPIRED,
+}
+
 idempotency_lock = Lock()
+
+
+class _AudioFormatError(Exception):
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+def _get_session_audio_lock(session_id: str) -> asyncio.Lock:
+    with idempotency_lock:
+        return session_audio_locks.setdefault(session_id, asyncio.Lock())
+
+
+async def _cleanup_session_transcriber(
+    session_id: str,
+    drop_lock: bool = False,
+) -> None:
+    with idempotency_lock:
+        entry = active_transcribers.pop(session_id, None)
+        if drop_lock:
+            session_audio_locks.pop(session_id, None)
+
+    if entry is not None:
+        orchestrator = entry.get("orchestrator")
+        if orchestrator is not None and not orchestrator.is_closed:
+            try:
+                await orchestrator.cancel(reason="session_cleanup")
+            except Exception:
+                logger.debug(
+                    "Non-critical error cancelling session transcriber",
+                    extra={"session_id": session_id},
+                )
+
+
+def _next_transcript_message_id(session_id: str) -> int:
+    with idempotency_lock:
+        max_id = 0
+        for ev in event_history.get(session_id, []):
+            if ev.get("event_type") == "transcript":
+                payload = ev.get("payload")
+                if isinstance(payload, dict):
+                    msg_id = payload.get("id")
+                    if isinstance(msg_id, int) and not isinstance(msg_id, bool):
+                        max_id = max(max_id, msg_id)
+        return max_id + 1
+
+
+def _extract_pcm_audio(
+    raw_bytes: bytes,
+    content_type: str,
+    sample_rate: int,
+    channels: int,
+) -> tuple[bytes, int, int]:
+    normalized_ct = (content_type or "").lower().split(";")[0].strip()
+
+    if (
+        normalized_ct in {"audio/webm", "audio/ogg", "audio/mp4", "video/webm"}
+        or raw_bytes[:4] == b"\x1a\x45\xdf\xa3"
+    ):
+        raise _AudioFormatError(
+            status_code=415,
+            code="UNSUPPORTED_AUDIO_FORMAT",
+            message="Encoded container audio must be decoded to 16-bit PCM before upload.",
+        )
+
+    is_wav = (
+        normalized_ct in {"audio/wav", "audio/wave", "audio/x-wav"}
+        or (len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE")
+    )
+
+    if is_wav:
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                wav_channels = wf.getnchannels()
+                wav_width = wf.getsampwidth()
+                wav_rate = wf.getframerate()
+                pcm_frames = wf.readframes(wf.getnframes())
+        except wave.Error as exc:
+            raise _AudioFormatError(
+                status_code=400,
+                code="INVALID_AUDIO_FORMAT",
+                message="Invalid WAV audio payload.",
+            ) from exc
+
+        if wav_width != 2:
+            raise _AudioFormatError(
+                status_code=400,
+                code="INVALID_AUDIO_FORMAT",
+                message="WAV audio must use 16-bit PCM samples.",
+            )
+        if wav_channels not in (1, 2):
+            raise _AudioFormatError(
+                status_code=400,
+                code="INVALID_AUDIO_FORMAT",
+                message="WAV audio must be mono or stereo.",
+            )
+        if wav_rate < 8000 or wav_rate > 48000:
+            raise _AudioFormatError(
+                status_code=400,
+                code="INVALID_AUDIO_FORMAT",
+                message="WAV sample rate must be between 8000 and 48000 Hz.",
+            )
+        if not pcm_frames:
+            raise _AudioFormatError(
+                status_code=400,
+                code="EMPTY_AUDIO",
+                message="WAV audio payload contains no samples.",
+            )
+        return pcm_frames, wav_rate, wav_channels
+
+    bytes_per_frame = 2 * channels
+    if len(raw_bytes) % bytes_per_frame != 0:
+        raise _AudioFormatError(
+            status_code=400,
+            code="INVALID_AUDIO_FORMAT",
+            message=(
+                f"PCM audio byte length must be a multiple of {bytes_per_frame} bytes."
+            ),
+        )
+
+    return raw_bytes, sample_rate, channels
 
 
 def get_correlation_id(request: Request):
@@ -312,7 +450,7 @@ def create_stream_token(session_id: str):
 
 # Process session events
 @app.post("/sessions/{session_id}/events")
-def mock_session_event(
+async def mock_session_event(
     session_id: str,
     event: MockEvent,
     request: Request,
@@ -397,7 +535,13 @@ def mock_session_event(
             }
         )
 
-        return response
+    if resolved_event_type in {"stop", "complete", "fail", "expire"}:
+        await _cleanup_session_transcriber(
+            session_id,
+            drop_lock=(resolved_event_type in {"complete", "fail", "expire"}),
+        )
+
+    return response
 
 
 # Retrieve stored event history
@@ -583,6 +727,201 @@ async def stream_session_events(
 
 
 from app.module_health import get_module_health
+
+
+async def _process_session_audio_upload(
+    session_id: str,
+    request: Request,
+    raw_body: bytes,
+    sample_rate: int,
+    channels: int,
+    finalize: bool,
+    idempotency_key: str | None,
+):
+    correlation_id = get_correlation_id(request)
+    session_lock = _get_session_audio_lock(session_id)
+
+    async with session_lock:
+        existing_session = session_repository.get(session_id)
+        if existing_session is None:
+            raise StarletteHTTPException(status_code=404)
+
+        if existing_session.state in TERMINAL_AUDIO_STATES:
+            await _cleanup_session_transcriber(session_id, drop_lock=False)
+            raise ValueError(
+                "Cannot upload audio for a stopped, completed, failed, or expired session."
+            )
+
+        store_key = None
+        if idempotency_key:
+            store_key = (session_id, idempotency_key)
+            with idempotency_lock:
+                previous_result = idempotency_store.get(store_key)
+
+            if previous_result is not None:
+                if previous_result["event_type"] != "audio":
+                    raise StarletteHTTPException(
+                        status_code=409,
+                        detail="Idempotency key was already used for another event.",
+                    )
+                return previous_result["response"]
+
+        with idempotency_lock:
+            existing_entry = active_transcribers.get(session_id)
+
+        if not raw_body:
+            if finalize and existing_entry is not None:
+                pcm_audio = b""
+                effective_rate = sample_rate
+                effective_channels = channels
+            else:
+                error = create_error(
+                    code="EMPTY_AUDIO",
+                    message="Audio payload cannot be empty.",
+                    correlation_id=correlation_id,
+                    retryable=False,
+                )
+                return JSONResponse(status_code=400, content=error.model_dump())
+        else:
+            try:
+                pcm_audio, effective_rate, effective_channels = _extract_pcm_audio(
+                    raw_bytes=raw_body,
+                    content_type=request.headers.get("content-type", ""),
+                    sample_rate=sample_rate,
+                    channels=channels,
+                )
+            except _AudioFormatError as exc:
+                error = create_error(
+                    code=exc.code,
+                    message=exc.message,
+                    correlation_id=correlation_id,
+                    retryable=False,
+                )
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content=error.model_dump(),
+                )
+
+        initial_message_id = _next_transcript_message_id(session_id)
+
+        def publish_transcript_message(message: dict[str, Any]) -> None:
+            with idempotency_lock:
+                current_session = session_repository.get(session_id)
+                if current_session is None or current_session.state in TERMINAL_AUDIO_STATES:
+                    return
+                record_event(
+                    session_id=session_id,
+                    event_type="transcript",
+                    session_data=current_session.model_dump(mode="json"),
+                    payload=message,
+                )
+
+        gateway = TranscriptionGateway()
+        try:
+            result = await gateway.transcribe_with_events(
+                session_id=session_id,
+                correlation_id=correlation_id,
+                audio_data=pcm_audio,
+                sample_rate=effective_rate,
+                channels=effective_channels,
+                initial_message_id=initial_message_id,
+                on_message=publish_transcript_message,
+                finalize=finalize,
+                orchestrator=(
+                    existing_entry["orchestrator"] if existing_entry else None
+                ),
+                mapper=existing_entry["mapper"] if existing_entry else None,
+            )
+        except (TranscriberError, Exception):
+            with idempotency_lock:
+                active_transcribers.pop(session_id, None)
+            error = create_error(
+                code="TRANSCRIPTION_FAILED",
+                message="Audio transcription failed.",
+                correlation_id=correlation_id,
+                retryable=True,
+            )
+            return JSONResponse(status_code=500, content=error.model_dump())
+
+        returned_orchestrator = result.get("orchestrator")
+        returned_mapper = result.get("mapper")
+
+        with idempotency_lock:
+            if (
+                finalize
+                or returned_orchestrator is None
+                or returned_orchestrator.is_closed
+            ):
+                active_transcribers.pop(session_id, None)
+            else:
+                active_transcribers[session_id] = {
+                    "orchestrator": returned_orchestrator,
+                    "mapper": returned_mapper,
+                }
+
+        response = {
+            "mode": settings.app_mode,
+            "session_id": session_id,
+            "correlation_id": correlation_id,
+            "status": "finalized" if finalize else "interim",
+            "transcript": result["transcript"],
+            "interim_text": result["interim_text"],
+            "messages": result["messages"],
+            "events_emitted": len(result["messages"]),
+        }
+
+        if store_key is not None:
+            with idempotency_lock:
+                idempotency_store[store_key] = {
+                    "event_type": "audio",
+                    "response": response,
+                }
+
+        return response
+
+
+@app.post("/sessions/{session_id}/audio")
+async def upload_session_audio(
+    session_id: str,
+    request: Request,
+    sample_rate: int = Query(default=16000, ge=8000, le=48000),
+    channels: int = Query(default=1, ge=1, le=2),
+    finalize: bool = Query(default=True),
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+    ),
+):
+    raw_body = await request.body()
+    return await _process_session_audio_upload(
+        session_id=session_id,
+        request=request,
+        raw_body=raw_body,
+        sample_rate=sample_rate,
+        channels=channels,
+        finalize=finalize,
+        idempotency_key=idempotency_key,
+    )
+
+
+@app.post("/sessions/{session_id}/audio/finalize")
+async def finalize_session_audio(
+    session_id: str,
+    request: Request,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+    ),
+):
+    return await _process_session_audio_upload(
+        session_id=session_id,
+        request=request,
+        raw_body=b"",
+        sample_rate=16000,
+        channels=1,
+        finalize=True,
+        idempotency_key=idempotency_key,
+    )
 
 
 @app.get("/health/modules")

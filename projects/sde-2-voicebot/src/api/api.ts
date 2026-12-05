@@ -1,4 +1,9 @@
-import type { NewSessionEvent, Session, ApiResponse } from '../types/session'
+import type {
+  NewSessionEvent,
+  Session,
+  ApiResponse,
+  TranscriptMessage,
+} from '../types/session'
 import { getApiErrorMessage } from './apiError'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '')
@@ -30,9 +35,61 @@ export interface BackendWorkflowResponse {
   pending_approvals?: BackendApprovalRequest[]
 }
 
+export interface BackendAudioTranscriptionResponse {
+  session_id: string
+  correlation_id: string
+  status: string
+  transcript: string
+  interim_text?: string
+  messages: TranscriptMessage[]
+  events_emitted: number
+}
+
 function getAuthHeaders(): Record<string, string> {
   const token = import.meta.env.VITE_API_AUTH_TOKEN
   return token ? { Authorization: `Bearer ${token}` } : {}
+}
+
+async function parseApiResponse<T>(response: Response): Promise<ApiResponse<T>> {
+  const body = await response.json().catch(() => null) as
+    | T
+    | {
+        data?: T
+        error?: { message?: string }
+        message_safe_for_user?: string
+        detail?: string
+        message?: string
+      }
+    | null
+
+  if (!response.ok) {
+    const errorBody = body as {
+      error?: { message?: string }
+      message_safe_for_user?: string
+      detail?: string
+      message?: string
+    } | null
+    return {
+      success: false,
+      error: {
+        message:
+          errorBody?.error?.message ||
+          errorBody?.message_safe_for_user ||
+          errorBody?.message ||
+          errorBody?.detail ||
+          `Request failed with status ${response.status}`,
+        statusCode: response.status,
+      },
+    }
+  }
+
+  const successBody = body as { data?: T } | T | null
+  const data =
+    successBody && typeof successBody === 'object' && 'data' in successBody
+      ? (successBody as { data: T }).data
+      : (successBody as T)
+
+  return { success: true, data }
 }
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<ApiResponse<T>> {
@@ -46,37 +103,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<ApiRespo
       },
     })
 
-    const body = await response.json().catch(() => null) as
-      | T
-      | { data?: T; error?: { message?: string }; detail?: string; message?: string }
-      | null
-
-    if (!response.ok) {
-      const errorBody = body as {
-        error?: { message?: string }
-        detail?: string
-        message?: string
-      } | null
-      return {
-        success: false,
-        error: {
-          message:
-            errorBody?.error?.message ||
-            errorBody?.message ||
-            errorBody?.detail ||
-            `Request failed with status ${response.status}`,
-          statusCode: response.status,
-        },
-      }
-    }
-
-    const successBody = body as { data?: T } | T | null
-    const data =
-      successBody && typeof successBody === 'object' && 'data' in successBody
-        ? (successBody as { data: T }).data
-        : (successBody as T)
-
-    return { success: true, data }
+    return await parseApiResponse<T>(response)
   } catch (error) {
     return {
       success: false,
@@ -286,6 +313,76 @@ export async function runSessionPipeline(
     `/sessions/${encodeURIComponent(sessionId)}/run`,
     { method: 'POST' },
   )
+}
+
+export async function uploadSessionAudio(
+  sessionId: string,
+  pcmAudio: Uint8Array | ArrayBuffer,
+  options?: {
+    sampleRate?: number
+    channels?: number
+    finalize?: boolean
+    idempotencyKey?: string
+  },
+): Promise<ApiResponse<BackendAudioTranscriptionResponse>> {
+  if (!sessionId.trim()) {
+    return {
+      success: false,
+      error: {
+        message: 'A valid session ID is required to upload audio.',
+        statusCode: 400,
+      },
+    }
+  }
+
+  const payloadBytes = new Uint8Array(pcmAudio)
+  if (payloadBytes.byteLength === 0) {
+    return {
+      success: false,
+      error: {
+        message: 'Recorded audio payload is empty.',
+        statusCode: 400,
+      },
+    }
+  }
+
+  const sampleRate = options?.sampleRate ?? 16000
+  const channels = options?.channels ?? 1
+  const params = new URLSearchParams({
+    sample_rate: String(sampleRate),
+    channels: String(channels),
+  })
+  if (options?.finalize !== undefined) {
+    params.set('finalize', String(options.finalize))
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    ...getAuthHeaders(),
+  }
+  if (options?.idempotencyKey) {
+    headers['Idempotency-Key'] = options.idempotencyKey
+  }
+
+  try {
+    const response = await fetch(
+      `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/audio?${params.toString()}`,
+      {
+        method: 'POST',
+        headers,
+        body: payloadBytes,
+      },
+    )
+
+    return await parseApiResponse<BackendAudioTranscriptionResponse>(response)
+  } catch (error) {
+    return {
+      success: false,
+      error: {
+        message: getApiErrorMessage(error),
+      },
+    }
+  }
 }
 
 async function resolveApprovalId(

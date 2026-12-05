@@ -5,6 +5,7 @@ import {
   AudioLifecycle,
   type AudioStatus,
 } from "./audio/audioLifecycle";
+import { convertBlobToPcm16 } from "./audio/pcmConverter";
 import type {
   LiveConnectionStatus,
   TranscriptMessage,
@@ -21,17 +22,24 @@ import {
   startSession,
   startSessionWorkflow,
   stopSession,
+  uploadSessionAudio,
   type BackendApprovalRequest,
 } from "./api/api";
 import "./App.css";
 
-function App() {
+interface AppProps {
+  backend?: MockLiveBackend | RealLiveBackend;
+}
+
+function App({ backend: injectedBackend }: AppProps = {}) {
   const [isSessionActive, setIsSessionActive] = useState(false);
 
   const [recordingStatus, setRecordingStatus] =
     useState<AudioStatus>("idle");
 
   const [isLoading, setIsLoading] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [selectedMicrophoneId, setSelectedMicrophoneId] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
   // Screen context is OFF by default.
@@ -43,7 +51,9 @@ function App() {
 
   const [liveConnectionStatus, setLiveConnectionStatus] =
     useState<LiveConnectionStatus>(
-      import.meta.env.MODE === "test" ? "connected" : "disconnected"
+      import.meta.env.MODE === "test" && !injectedBackend
+        ? "connected"
+        : "disconnected"
     );
   const [workflowSteps, setWorkflowSteps] = useState<WorkflowStep[]>([
     { id: "audio", label: "Capture audio", status: "pending" },
@@ -65,7 +75,7 @@ function App() {
   const [lastEventId, setLastEventId] = useState(0);
   const [sessionId, setSessionId] = useState("");
   const [messages, setMessages] = useState<TranscriptMessage[]>([
-    ...(import.meta.env.MODE === "test"
+    ...(import.meta.env.MODE === "test" && !injectedBackend
       ? [mockTranscript[0], mockTranscript[1], mockTranscript[2], mockTranscript[4]]
       : []),
   ]);
@@ -138,12 +148,19 @@ function App() {
   const liveBackend = useRef<MockLiveBackend | RealLiveBackend | null>(null);
   const reconnectTimer = useRef<number | null>(null);
   const recordingStartVersion = useRef(0);
+  const audioUploadVersion = useRef(0);
+  const workflowStepsRef = useRef(workflowSteps);
+  useEffect(() => {
+    workflowStepsRef.current = workflowSteps;
+  }, [workflowSteps]);
   const approvalDialogRef = useRef<HTMLElement | null>(null);
 
   if (liveBackend.current === null) {
-    liveBackend.current = import.meta.env.MODE === "test"
-      ? new MockLiveBackend()
-      : new RealLiveBackend();
+    liveBackend.current =
+      injectedBackend ??
+      (import.meta.env.MODE === "test"
+        ? new MockLiveBackend()
+        : new RealLiveBackend());
   }
 
   useEffect(() => {
@@ -163,11 +180,37 @@ function App() {
       if (event.type === "workflow") {
         setWorkflowSteps(event.payload);
       } else if (event.type === "transcript") {
-        setMessages((previousMessages) =>
-          previousMessages.some((message) => message.id === event.payload.id)
-            ? previousMessages
-            : [...previousMessages, event.payload]
-        );
+        setMessages((previousMessages) => {
+          const incoming = event.payload;
+          const existingIndex = previousMessages.findIndex(
+            (message) => message.id === incoming.id
+          );
+          if (existingIndex === -1) {
+            return [...previousMessages, incoming];
+          }
+
+          const existing = previousMessages[existingIndex];
+          if (existing.type === "final" && incoming.type === "interim") {
+            return previousMessages;
+          }
+
+          const shouldUpdate =
+            (existing.type === "interim" && incoming.type === "final") ||
+            incoming.revision > existing.revision ||
+            (incoming.revision === existing.revision &&
+              incoming.type === existing.type &&
+              (incoming.text !== existing.text ||
+                incoming.confidence !== existing.confidence ||
+                incoming.isRevised !== existing.isRevised));
+
+          if (!shouldUpdate) {
+            return previousMessages;
+          }
+
+          const updated = [...previousMessages];
+          updated[existingIndex] = incoming;
+          return updated;
+        });
       } else if (event.type === "approval") {
         setApprovalScreenContextEnabled(event.payload.screenContextEnabled);
         setApprovalAction(event.payload.action || event.payload.message);
@@ -201,6 +244,8 @@ function App() {
       if (reconnectTimer.current !== null) {
         window.clearTimeout(reconnectTimer.current);
       }
+      audioUploadVersion.current += 1;
+      audioLifecycle.current?.stop();
       unsubscribe();
       unsubscribeStatus();
       backend.disconnect();
@@ -230,6 +275,8 @@ function App() {
 
   // Start a real session or create the mock session in tests.
   const handleStart = async () => {
+    audioUploadVersion.current += 1;
+    setIsTranscribing(false);
     setIsLoading(true);
     setErrorMessage("");
 
@@ -278,6 +325,8 @@ function App() {
   // Stop recording and the backend session.
   const handleStop = async () => {
     recordingStartVersion.current += 1;
+    audioUploadVersion.current += 1;
+    setIsTranscribing(false);
 
     if (recordingStatus === "recording" || recordingStatus === "paused") {
       audioLifecycle.current!.stop();
@@ -315,7 +364,7 @@ function App() {
     setErrorMessage("");
 
     try {
-      await audioLifecycle.current!.start();
+      await audioLifecycle.current!.start(selectedMicrophoneId || undefined);
 
       if (startVersion !== recordingStartVersion.current) {
         audioLifecycle.current!.stop();
@@ -324,7 +373,7 @@ function App() {
       }
 
       setRecordingStatus("recording");
-      const currentSteps = workflowSteps;
+      const currentSteps = workflowStepsRef.current;
       if (isSessionActive && currentSteps[0]?.status === "active") {
         await publishWorkflow([
           { ...currentSteps[0], status: "complete" },
@@ -641,10 +690,95 @@ function App() {
     );
   };
 
-  // Stop recording.
-  const handleStopRecording = () => {
-    audioLifecycle.current!.stop();
-    setRecordingStatus("stopped");
+  // Stop recording, convert WebM audio to PCM, and upload to backend transcription.
+  const handleStopRecording = async () => {
+    if (
+      isTranscribing ||
+      (recordingStatus !== "recording" && recordingStatus !== "paused")
+    ) {
+      return;
+    }
+
+    const uploadVersion = audioUploadVersion.current;
+    setIsTranscribing(true);
+    setErrorMessage("");
+
+    try {
+      const recordedBlob = await audioLifecycle.current!.stopAndGetBlob();
+      setRecordingStatus("stopped");
+
+      if (uploadVersion !== audioUploadVersion.current) {
+        return;
+      }
+
+      if (liveBackend.current instanceof MockLiveBackend) {
+        return;
+      }
+
+      if (!sessionId) {
+        setErrorMessage("Start a session before transcribing recorded audio.");
+        return;
+      }
+
+      if (!recordedBlob || recordedBlob.size === 0) {
+        setErrorMessage("No audio data was recorded.");
+        return;
+      }
+
+      const pcmAudio = await convertBlobToPcm16(recordedBlob);
+      if (uploadVersion !== audioUploadVersion.current) {
+        return;
+      }
+
+      const response = await uploadSessionAudio(sessionId, pcmAudio.pcmData, {
+        sampleRate: pcmAudio.sampleRate,
+        channels: pcmAudio.channels,
+      });
+
+      if (uploadVersion !== audioUploadVersion.current) {
+        return;
+      }
+
+      if (!response.success || !response.data) {
+        setErrorMessage(
+          response.error?.message || "Unable to transcribe recorded audio."
+        );
+        return;
+      }
+
+      const latestSteps = workflowStepsRef.current;
+      if (
+        response.data.transcript.trim() &&
+        latestSteps[1]?.id === "transcript" &&
+        latestSteps[1]?.status === "active"
+      ) {
+        await publishWorkflow(
+          latestSteps.map((step, index) => {
+            if (index <= 1) {
+              return { ...step, status: "complete" as const };
+            }
+            if (index === 2) {
+              return { ...step, status: "active" as const };
+            }
+            return step;
+          }),
+          sessionId
+        );
+      }
+    } catch (error) {
+      setRecordingStatus("stopped");
+      if (uploadVersion === audioUploadVersion.current) {
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "Unable to process recorded audio."
+        );
+      }
+    } finally {
+      if (uploadVersion === audioUploadVersion.current) {
+        setIsTranscribing(false);
+      }
+    }
   };
 
   // Add transcript message.
@@ -681,20 +815,75 @@ function App() {
   };
 
   // Finalize interim transcript.
-  const handleFinalizeTranscript = () => {
+  const handleFinalizeTranscript = async () => {
+    const interimMessages = messages.filter(
+      (message) => message.type === "interim"
+    );
+    if (interimMessages.length === 0) {
+      return;
+    }
+
+    const finalizedMessages: TranscriptMessage[] = interimMessages.map(
+      (message) => ({
+        ...message,
+        type: "final",
+        confidence: 0.94,
+        revision: message.revision + 1,
+        isRevised: true,
+      })
+    );
+
+    const finalizedById = new Map(
+      finalizedMessages.map((message) => [message.id, message])
+    );
+
     setMessages((previousMessages) =>
-      previousMessages.map((message) =>
-        message.type === "interim"
-          ? {
-              ...message,
-              type: "final",
-              confidence: 0.94,
-              revision: message.revision + 1,
-              isRevised: true,
-            }
-          : message
+      previousMessages.map(
+        (message) => finalizedById.get(message.id) ?? message
       )
     );
+
+    if (liveBackend.current instanceof MockLiveBackend) {
+      for (const finalized of finalizedMessages) {
+        liveBackend.current.publish({
+          type: "transcript",
+          payload: finalized,
+        });
+      }
+    } else if (sessionId) {
+      for (const finalized of finalizedMessages) {
+        const response = await publishSessionEvent(sessionId, {
+          type: "transcript",
+          payload: finalized,
+        });
+        if (!response.success) {
+          setErrorMessage(
+            response.error?.message || "Unable to finalize transcript."
+          );
+          return;
+        }
+      }
+    }
+
+    const latestSteps = workflowStepsRef.current;
+    if (
+      isSessionActive &&
+      latestSteps[1]?.id === "transcript" &&
+      latestSteps[1]?.status === "active"
+    ) {
+      await publishWorkflow(
+        latestSteps.map((step, index) => {
+          if (index <= 1) {
+            return { ...step, status: "complete" as const };
+          }
+          if (index === 2) {
+            return { ...step, status: "active" as const };
+          }
+          return step;
+        }),
+        sessionId
+      );
+    }
   };
 
   return (
@@ -797,12 +986,17 @@ function App() {
             <p role="status">Starting microphone...</p>
           )}
 
+          {isTranscribing && (
+            <p role="status">Transcribing recorded audio...</p>
+          )}
+
           <div className="session-buttons">
             <button
               type="button"
               onClick={handleStartRecording}
               disabled={
                 isLoading ||
+                isTranscribing ||
                 recordingStatus === "recording" ||
                 recordingStatus === "paused"
               }
@@ -830,8 +1024,9 @@ function App() {
               type="button"
               onClick={handleStopRecording}
               disabled={
-                recordingStatus !== "recording" &&
-                recordingStatus !== "paused"
+                isTranscribing ||
+                (recordingStatus !== "recording" &&
+                  recordingStatus !== "paused")
               }
             >
               Stop Recording
@@ -927,7 +1122,7 @@ function App() {
         </section>
 
         {/* Microphone selection */}
-        <MicrophoneSelector />
+        <MicrophoneSelector onDeviceChange={setSelectedMicrophoneId} />
 
         {/* Context and source panel */}
         <section className="context-section">
