@@ -72,11 +72,11 @@ python projects/sde-2-voicebot/run_mock.py
 
 Server URL:
 
-http://127.0.0.1:8001
+http://127.0.0.1:8000
 
 API documentation:
 
-http://127.0.0.1:8001/docs
+http://127.0.0.1:8000/docs
 
 ## 6. API Endpoints
 

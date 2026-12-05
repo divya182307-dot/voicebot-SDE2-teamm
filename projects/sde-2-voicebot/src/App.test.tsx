@@ -53,6 +53,7 @@ import { RealLiveBackend } from './api/liveBackend'
 describe('Academia AI Voice Co-Pilot', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    window.sessionStorage.clear()
     audioMock.start.mockResolvedValue(undefined)
     audioMock.stopAndGetBlob.mockResolvedValue(
       new Blob([new Uint8Array([0x01, 0x00, 0x02, 0x00])], { type: 'audio/pcm' }),
@@ -643,26 +644,36 @@ describe('Academia AI Voice Co-Pilot', () => {
       if (url.endsWith('/events')) {
         return new Response(JSON.stringify({ event: { id: 1 } }))
       }
+      if (url.includes('/workflow')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'completed',
+            requires_user_approval: false,
+          }),
+        )
+      }
       if (url.includes('/audio')) {
         return new Response(
           JSON.stringify({
             session_id: 'mock-session-001',
             correlation_id: 'corr-1',
-            status: 'finalized',
-            transcript: 'What is quicksort?',
+            status: 'interim',
+            transcript: '',
+            interim_text: 'What is',
             messages: [
               {
                 id: 1,
                 speaker: 'Student',
-                text: 'What is quicksort?',
+                text: 'What is',
                 timestamp: '12:00 PM',
-                type: 'final',
-                confidence: 0.98,
-                revision: 2,
-                isRevised: true,
+                type: 'interim',
+                confidence: 0.75,
+                revision: 1,
+                isRevised: false,
               },
             ],
-            events_emitted: 2,
+            events_emitted: 1,
           }),
         )
       }
@@ -787,7 +798,19 @@ describe('Academia AI Voice Co-Pilot', () => {
 
     const fetchMock = vi.fn<
       (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
-    >(async () => new Response(JSON.stringify({ event: { id: 1 } })))
+    >(async (input) => {
+      const url = String(input)
+      if (url.includes('/workflow')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'completed',
+            requires_user_approval: false,
+          }),
+        )
+      }
+      return new Response(JSON.stringify({ event: { id: 1 } }))
+    })
     vi.stubGlobal('fetch', fetchMock)
 
     render(<App backend={new RealLiveBackend()} />)
@@ -849,5 +872,485 @@ describe('Academia AI Voice Co-Pilot', () => {
       await screen.findByText(/Start a session before transcribing recorded audio\./),
     ).toBeInTheDocument()
     expect(audioMock.stopAndGetBlob).toHaveBeenCalledTimes(1)
+  })
+
+  it('should automatically trigger workflow and open approval dialog after Stop Recording produces a consequential transcript, then approve without double execution', async () => {
+    class MockSseSource {
+      static instances: MockSseSource[] = []
+      onopen: ((event: Event) => void) | null = null
+      listeners = new Map<string, EventListener>()
+      close = vi.fn()
+      readonly url: string
+      constructor(url: string) {
+        this.url = url
+        MockSseSource.instances.push(this)
+      }
+      addEventListener(type: string, listener: EventListener) {
+        this.listeners.set(type, listener)
+      }
+      emit(eventName: string, payload: Record<string, unknown>) {
+        this.listeners.get(eventName)?.({ data: JSON.stringify(payload) } as MessageEvent)
+      }
+    }
+
+    vi.stubGlobal('EventSource', MockSseSource)
+
+    const fetchMock = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/stream-token')) {
+        return new Response(JSON.stringify({ stream_token: 'tok-1', expires_in: 60 }))
+      }
+      if (url.endsWith('/events')) {
+        return new Response(JSON.stringify({ event: { id: 1 } }))
+      }
+      if (url.includes('/audio')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            correlation_id: 'corr-1',
+            status: 'finalized',
+            transcript: 'Move these files into the project folder',
+            messages: [
+              {
+                id: 1,
+                speaker: 'Student',
+                text: 'Move these files into the project folder',
+                timestamp: '12:00 PM',
+                type: 'final',
+                confidence: 0.98,
+                revision: 2,
+                isRevised: true,
+              },
+            ],
+            events_emitted: 2,
+          }),
+        )
+      }
+      if (url.includes('/workflow')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'awaiting_approval',
+            pending_approvals: [
+              {
+                approval_id: 'appr-123',
+                step_id: 'step-1',
+                tool_name: 'move_file',
+                risk_level: 'sensitive',
+                action_summary: "Execution of 'move_file': Move identified files",
+                status: 'pending',
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/approvals/appr-123/approve')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'succeeded',
+            pending_approvals: [],
+          }),
+        )
+      }
+      return new Response('{}')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App backend={new RealLiveBackend()} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Session' }))
+    await screen.findByText('Session Status: active')
+    const sse = MockSseSource.instances[0]
+    act(() => {
+      sse.onopen?.(new Event('open'))
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Recording' }))
+    await screen.findByText('● Recording in progress')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Recording' }))
+
+    // Approval dialog should open automatically without requiring manual Advance Workflow clicks
+    const dialog = await screen.findByRole('dialog', { name: 'Approve or Reject Action' })
+    expect(dialog).toBeInTheDocument()
+    expect(within(dialog).getAllByText(/Execution of 'move_file': Move identified files/).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Approval review').nextSibling).toHaveTextContent('active')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.getByText('Approval Decision: Approved')).toBeInTheDocument()
+      expect(screen.getByText('Actions executed: 1')).toBeInTheDocument()
+      expect(screen.getByText('Approval review').nextSibling).toHaveTextContent('complete')
+    })
+
+    // Simulate matching SSE execution/approval-decision events arriving -> must NOT double-increment executionCount
+    act(() => {
+      sse.emit('execution', {
+        event_id: 20,
+        session_id: 'mock-session-001',
+        event_type: 'execution',
+        payload: { message: 'Approved action executed.', approvalId: 'appr-123' },
+      })
+    })
+    expect(screen.getByText('Actions executed: 1')).toBeInTheDocument()
+
+    expect(
+      fetchMock.mock.calls.some(([url]) =>
+        String(url).includes('/api/sessions/mock-session-001/workflow?transcript=Move%20these%20files%20into%20the%20project%20folder'),
+      ),
+    ).toBe(true)
+  })
+
+  it('should activate approval workflow when Finalize Interim Transcript finalizes a consequential transcript', async () => {
+    class MockSseSource {
+      static instances: MockSseSource[] = []
+      onopen: ((event: Event) => void) | null = null
+      listeners = new Map<string, EventListener>()
+      close = vi.fn()
+      readonly url: string
+      constructor(url: string) {
+        this.url = url
+        MockSseSource.instances.push(this)
+      }
+      addEventListener(type: string, listener: EventListener) {
+        this.listeners.set(type, listener)
+      }
+      emit(eventName: string, payload: Record<string, unknown>) {
+        this.listeners.get(eventName)?.({ data: JSON.stringify(payload) } as MessageEvent)
+      }
+    }
+
+    vi.stubGlobal('EventSource', MockSseSource)
+
+    const fetchMock = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/stream-token')) {
+        return new Response(JSON.stringify({ stream_token: 'tok-1', expires_in: 60 }))
+      }
+      if (url.includes('/workflow')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'awaiting_approval',
+            pending_approvals: [
+              {
+                approval_id: 'appr-del-1',
+                tool_name: 'delete_files',
+                risk_level: 'destructive',
+                action_summary: "Execution of 'delete_files': Permanently delete files",
+                status: 'pending',
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/approvals/appr-del-1/reject')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'cancelled',
+            pending_approvals: [],
+          }),
+        )
+      }
+      return new Response(JSON.stringify({ event: { id: 1 } }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App backend={new RealLiveBackend()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Start Session' }))
+    await screen.findByText('Session Status: active')
+
+    const sse = MockSseSource.instances[0]
+    act(() => {
+      sse.onopen?.(new Event('open'))
+      sse.emit('transcript', {
+        event_id: 3,
+        session_id: 'mock-session-001',
+        event_type: 'transcript',
+        payload: {
+          id: 9,
+          speaker: 'Student',
+          text: 'Delete files in project',
+          timestamp: '12:02 PM',
+          type: 'interim',
+          confidence: 0.81,
+          revision: 1,
+          isRevised: false,
+        },
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Finalize Interim Transcript' }))
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Approve or Reject Action' }),
+    ).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }))
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(screen.getByText(/Approval Decision: Rejected/)).toBeInTheDocument()
+      expect(screen.getByText('Approval review').nextSibling).toHaveTextContent('rejected')
+      expect(screen.getByText('Actions executed: 0')).toBeInTheDocument()
+    })
+  })
+
+  it('should restore transcript, workflow state, and pending approval after browser refresh without replaying stale dialogs', async () => {
+    class MockSseSource {
+      static instances: MockSseSource[] = []
+      onopen: ((event: Event) => void) | null = null
+      listeners = new Map<string, EventListener>()
+      close = vi.fn()
+      readonly url: string
+      constructor(url: string) {
+        this.url = url
+        MockSseSource.instances.push(this)
+      }
+      addEventListener(type: string, listener: EventListener) {
+        this.listeners.set(type, listener)
+      }
+    }
+
+    vi.stubGlobal('EventSource', MockSseSource)
+    window.sessionStorage.setItem('voicebot.activeSessionId', 'sess-refresh-1')
+
+    const fetchMock = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/sessions/sess-refresh-1')) {
+        return new Response(JSON.stringify({ id: 'sess-refresh-1', state: 'active' }))
+      }
+      if (url.endsWith('/sessions/sess-refresh-1/stream-token')) {
+        return new Response(JSON.stringify({ stream_token: 'tok-refresh', expires_in: 60 }))
+      }
+      if (url.endsWith('/sessions/sess-refresh-1/events')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'sess-refresh-1',
+            count: 3,
+            events: [
+              {
+                event_id: 1,
+                session_id: 'sess-refresh-1',
+                event_type: 'start',
+                session: { id: 'sess-refresh-1', state: 'active' },
+              },
+              {
+                event_id: 2,
+                session_id: 'sess-refresh-1',
+                event_type: 'transcript',
+                payload: {
+                  id: 1,
+                  speaker: 'Student',
+                  text: 'Move these files into the project folder',
+                  timestamp: '12:00 PM',
+                  type: 'final',
+                  confidence: 0.98,
+                  revision: 2,
+                  isRevised: true,
+                },
+              },
+              {
+                event_id: 3,
+                session_id: 'sess-refresh-1',
+                event_type: 'workflow',
+                payload: [
+                  { id: 'audio', label: 'Capture audio', status: 'complete' },
+                  { id: 'transcript', label: 'Build transcript', status: 'complete' },
+                  { id: 'reasoning', label: 'Generate assistant response', status: 'complete' },
+                  { id: 'approval', label: 'Approval review', status: 'active' },
+                ],
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/sessions/sess-refresh-1/workflow')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'sess-refresh-1',
+            status: 'awaiting_approval',
+            pending_approvals: [
+              {
+                approval_id: 'appr-refresh-99',
+                tool_name: 'move_file',
+                risk_level: 'sensitive',
+                action_summary: "Execution of 'move_file': Move identified files",
+                status: 'pending',
+              },
+            ],
+          }),
+        )
+      }
+      return new Response('{}')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App backend={new RealLiveBackend()} />)
+
+    expect(await screen.findByText('Session ID: sess-refresh-1')).toBeInTheDocument()
+    expect(screen.getByText('Move these files into the project folder')).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: 'Approve or Reject Action' })).toBeInTheDocument()
+    expect(screen.getByText('Approval review').nextSibling).toHaveTextContent('active')
+    expect(MockSseSource.instances[0].url).toBe(
+      '/api/sessions/sess-refresh-1/events/stream?last_event_id=3&stream_token=tok-refresh',
+    )
+  })
+
+  it('should clear stale state across real sessions and recover cleanly from an expired session via SSE and browser refresh', async () => {
+    class MockSseSource {
+      static instances: MockSseSource[] = []
+      onopen: ((event: Event) => void) | null = null
+      listeners = new Map<string, EventListener>()
+      close = vi.fn()
+      readonly url: string
+      constructor(url: string) {
+        this.url = url
+        MockSseSource.instances.push(this)
+      }
+      addEventListener(type: string, listener: EventListener) {
+        this.listeners.set(type, listener)
+      }
+      emit(eventName: string, payload: Record<string, unknown>) {
+        this.listeners.get(eventName)?.({ data: JSON.stringify(payload) } as MessageEvent)
+      }
+    }
+
+    vi.stubGlobal('EventSource', MockSseSource)
+
+    const fetchMock = vi.fn<
+      (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    >(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/events') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        return new Response(
+          JSON.stringify({
+            event: { id: 1 },
+            session: {
+              id: 'mock-session-001',
+              state: body.event_type === 'start' ? 'active' : 'completed',
+            },
+          }),
+        )
+      }
+      if (url.endsWith('/stream-token')) {
+        return new Response(JSON.stringify({ stream_token: 'tok-e', expires_in: 60 }))
+      }
+      if (url.includes('/workflow') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            session_id: 'mock-session-001',
+            status: 'awaiting_approval',
+            pending_approvals: [
+              {
+                approval_id: 'appr-exp-1',
+                tool_name: 'move_file',
+                risk_level: 'sensitive',
+                action_summary: "Execution of 'move_file': Move identified files",
+                status: 'pending',
+              },
+            ],
+          }),
+        )
+      }
+      if (url.endsWith('/approve')) {
+        return new Response(JSON.stringify({ status: 'succeeded', pending_approvals: [] }))
+      }
+      return new Response('{}')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App backend={new RealLiveBackend()} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Session' }))
+    await screen.findByText('Session ID: mock-session-001')
+
+    const sse1 = MockSseSource.instances[0]
+    act(() => {
+      sse1.onopen?.(new Event('open'))
+      sse1.emit('transcript', {
+        event_id: 2,
+        session_id: 'mock-session-001',
+        event_type: 'transcript',
+        payload: {
+          id: 50,
+          speaker: 'Student',
+          text: 'move files',
+          timestamp: '12:10 PM',
+          type: 'interim',
+          confidence: 0.85,
+          revision: 1,
+          isRevised: false,
+        },
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Finalize Interim Transcript' }))
+    expect(await screen.findByRole('dialog', { name: 'Approve or Reject Action' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText('Actions executed: 1')).toBeInTheDocument()
+
+    // Simulate backend SSE session expiration
+    act(() => {
+      sse1.emit('expire', {
+        event_id: 9,
+        session_id: 'mock-session-001',
+        event_type: 'expire',
+        session: { id: 'mock-session-001', state: 'expired' },
+      })
+    })
+
+    expect(await screen.findByText('Session Status: expired')).toBeInTheDocument()
+    expect(
+      screen.getByText('Session expired. Click Start Session to start a new session.'),
+    ).toBeInTheDocument()
+    expect(window.sessionStorage.getItem('voicebot.activeSessionId')).toBeNull()
+    expect(sse1.close).toHaveBeenCalled()
+
+    const startBtn = screen.getByRole('button', { name: 'Start Session' })
+    expect(startBtn).toBeEnabled()
+
+    // Starting a new session clears old execution count and transcript timeline
+    fireEvent.click(startBtn)
+    await screen.findByText('Session Status: active')
+    expect(screen.getByText('Session ID: mock-session-001')).toBeInTheDocument()
+    expect(screen.getByText('Actions executed: 0')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /Transcript Timeline \(\s*0 messages\s*\)/ })).toBeInTheDocument()
+  })
+
+  it('should display an expired notice and allow starting a new session when restoring an expired session on refresh', async () => {
+    window.sessionStorage.setItem('voicebot.activeSessionId', 'sess-expired-refresh')
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.endsWith('/sessions/sess-expired-refresh')) {
+        return new Response(
+          JSON.stringify({ id: 'sess-expired-refresh', state: 'expired' }),
+        )
+      }
+      return new Response('{}')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App backend={new RealLiveBackend()} />)
+
+    expect(await screen.findByText('Session Status: expired')).toBeInTheDocument()
+    expect(
+      screen.getByText('Session expired. Click Start Session to start a new session.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Error: Your previous session expired. Click Start Session to start a new session.'),
+    ).toBeInTheDocument()
+    expect(window.sessionStorage.getItem('voicebot.activeSessionId')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Start Session' })).toBeEnabled()
   })
 })

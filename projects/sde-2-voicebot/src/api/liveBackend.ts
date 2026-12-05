@@ -79,13 +79,18 @@ function normalizeSseEvent(
     fallbackSessionId;
   const state = typeof sessionObj.state === "string" ? sessionObj.state : "";
 
+  const payload: { sessionId: string; status: "active" | "stopped"; expired?: boolean } = {
+    sessionId: resolvedSessionId,
+    status: STOPPED_BACKEND_STATES.has(state) ? "stopped" : "active",
+  };
+  if (state === "expired") {
+    payload.expired = true;
+  }
+
   return {
     id: eventId,
     type: "session",
-    payload: {
-      sessionId: resolvedSessionId,
-      status: STOPPED_BACKEND_STATES.has(state) ? "stopped" : "active",
-    },
+    payload,
   };
 }
 
@@ -114,6 +119,12 @@ export class RealLiveBackend {
 
   setStreamToken(streamToken: string | null): void {
     this.streamToken = streamToken;
+  }
+
+  setLastEventId(eventId: number): void {
+    if (Number.isInteger(eventId) && eventId >= 0) {
+      this.lastEventId = eventId;
+    }
   }
 
   connect(): void {

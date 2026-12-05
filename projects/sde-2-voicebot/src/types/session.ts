@@ -2,11 +2,13 @@ export interface Session {
   sessionId: string;
   status: "active" | "stopped";
   message: string;
+  expired?: boolean;
 }
 
 export interface ApiError {
   message: string;
   statusCode?: number;
+  code?: string;
 }
 
 export interface TranscriptMessage {
@@ -46,7 +48,7 @@ export type SessionEvent =
   | {
       id: number;
       type: "session";
-      payload: Pick<Session, "sessionId" | "status">;
+      payload: Pick<Session, "sessionId" | "status"> & { expired?: boolean };
     }
   | { id: number; type: "workflow"; payload: WorkflowStep[] }
   | { id: number; type: "transcript"; payload: TranscriptMessage }
@@ -64,9 +66,9 @@ export type SessionEvent =
   | {
       id: number;
       type: "approval-decision";
-      payload: { decision: "approved" | "rejected" };
+      payload: { decision: "approved" | "rejected"; approvalId?: string };
     }
-  | { id: number; type: "execution"; payload: { message: string } };
+  | { id: number; type: "execution"; payload: { message: string; approvalId?: string } };
 
 export type NewSessionEvent = SessionEvent extends infer Event
   ? Event extends SessionEvent

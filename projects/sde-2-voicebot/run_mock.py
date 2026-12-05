@@ -1,4 +1,5 @@
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -6,6 +7,7 @@ import sys
 PROJECT_DIR = Path(__file__).resolve().parent
 
 if __name__ == "__main__":
+    port = os.getenv("PORT", "8000")
     subprocess.run(
         [
             sys.executable,
@@ -15,7 +17,7 @@ if __name__ == "__main__":
             "--host",
             "127.0.0.1",
             "--port",
-            "8001",
+            port,
         ],
         cwd=PROJECT_DIR,
         check=True,

@@ -45,6 +45,15 @@ export interface BackendAudioTranscriptionResponse {
   events_emitted: number
 }
 
+export interface BackendSessionEventRecord {
+  event_id: number
+  session_id: string
+  event_type: string
+  timestamp?: string
+  session?: BackendSession
+  payload?: unknown
+}
+
 function getAuthHeaders(): Record<string, string> {
   const token = import.meta.env.VITE_API_AUTH_TOKEN
   return token ? { Authorization: `Bearer ${token}` } : {}
@@ -64,6 +73,7 @@ async function parseApiResponse<T>(response: Response): Promise<ApiResponse<T>> 
 
   if (!response.ok) {
     const errorBody = body as {
+      code?: string
       error?: { message?: string }
       message_safe_for_user?: string
       detail?: string
@@ -79,6 +89,7 @@ async function parseApiResponse<T>(response: Response): Promise<ApiResponse<T>> 
           errorBody?.detail ||
           `Request failed with status ${response.status}`,
         statusCode: response.status,
+        ...(errorBody?.code ? { code: errorBody.code } : {}),
       },
     }
   }
@@ -118,16 +129,18 @@ function toFrontendSession(
   session: BackendSession,
   message: string,
 ): Session {
+  const isExpired = session.state === 'expired'
   return {
     sessionId: session.id,
     status:
       session.state === 'completed' ||
       session.state === 'stopping' ||
       session.state === 'failed' ||
-      session.state === 'expired'
+      isExpired
         ? 'stopped'
         : 'active',
-    message,
+    message: isExpired ? 'Session expired' : message,
+    ...(isExpired ? { expired: true } : {}),
   }
 }
 
@@ -198,6 +211,32 @@ export async function startSession(): Promise<ApiResponse<Session>> {
   }
 }
 
+export async function getSession(
+  sessionId: string,
+): Promise<ApiResponse<Session>> {
+  const response = await apiRequest<BackendSession>(
+    `/sessions/${encodeURIComponent(sessionId)}`,
+  )
+
+  if (!response.success || !response.data) {
+    return {
+      success: false,
+      error: response.error || {
+        message: 'Unable to recover session.',
+        statusCode: 500,
+      },
+    }
+  }
+
+  if (response.data.state === 'active') {
+    activeSessionId = response.data.id
+  }
+
+  return {
+    success: true,
+    data: toFrontendSession(response.data, 'Session restored successfully'),
+  }
+}
 export async function stopSession(sessionId?: string): Promise<ApiResponse<Session>> {
   const targetSessionId = sessionId || activeSessionId || 'mock-session-001'
 
@@ -277,9 +316,18 @@ export async function publishSessionEvent(
   )
 }
 
+export async function getSessionEvents(
+  sessionId: string,
+): Promise<ApiResponse<{ session_id: string; count: number; events: BackendSessionEventRecord[] }>> {
+  return apiRequest<{ session_id: string; count: number; events: BackendSessionEventRecord[] }>(
+    `/sessions/${encodeURIComponent(sessionId)}/events`,
+  )
+}
+
 export async function startSessionWorkflow(
   sessionId: string,
   transcript: string,
+  screenContextEnabled = false,
 ): Promise<ApiResponse<BackendWorkflowResponse>> {
   const trimmed = transcript.trim()
   if (!trimmed) {
@@ -292,8 +340,9 @@ export async function startSessionWorkflow(
     }
   }
 
+  const screenParam = screenContextEnabled ? '&screen_context_enabled=true' : ''
   return apiRequest<BackendWorkflowResponse>(
-    `/sessions/${encodeURIComponent(sessionId)}/workflow?transcript=${encodeURIComponent(trimmed)}`,
+    `/sessions/${encodeURIComponent(sessionId)}/workflow?transcript=${encodeURIComponent(trimmed)}${screenParam}`,
     { method: 'POST' },
   )
 }

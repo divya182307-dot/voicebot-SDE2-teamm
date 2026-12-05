@@ -746,6 +746,18 @@ async def _process_session_audio_upload(
         if existing_session is None:
             raise StarletteHTTPException(status_code=404)
 
+        if existing_session.state == SessionState.EXPIRED:
+            await _cleanup_session_transcriber(session_id, drop_lock=False)
+            return JSONResponse(
+                status_code=409,
+                content=create_error(
+                    code="SESSION_EXPIRED",
+                    message="This session has expired. Start a new session to continue.",
+                    correlation_id=correlation_id,
+                    retryable=False,
+                ).model_dump(),
+            )
+
         if existing_session.state in TERMINAL_AUDIO_STATES:
             await _cleanup_session_transcriber(session_id, drop_lock=False)
             raise ValueError(
@@ -1020,21 +1032,94 @@ def workflow_response(gateway, result=None):
     }
 
 
+def _workflow_steps_payload(
+    approval_status: str = "pending",
+) -> list[dict[str, str]]:
+    return [
+        {"id": "audio", "label": "Capture audio", "status": "complete"},
+        {"id": "transcript", "label": "Build transcript", "status": "complete"},
+        {"id": "reasoning", "label": "Generate assistant response", "status": "complete"},
+        {"id": "approval", "label": "Approval review", "status": approval_status},
+    ]
+
+
+def _approval_event_payload(
+    pending_approval: dict[str, Any],
+    screen_context_enabled: bool = False,
+) -> dict[str, Any]:
+    action_summary = (
+        pending_approval.get("action_summary")
+        or "Execute the pending workflow action"
+    )
+    risk_label = pending_approval.get("risk_level") or "sensitive"
+    tool_name = pending_approval.get("tool_name")
+    tool_label = f" ({tool_name})" if tool_name else ""
+    return {
+        "message": action_summary,
+        "action": action_summary,
+        "reason": (
+            f"Backend workflow flagged this {risk_label} tool action"
+            f"{tool_label} for explicit approval."
+        ),
+        "screenContextEnabled": screen_context_enabled,
+        "approvalId": pending_approval["approval_id"],
+    }
+
+
+def _ensure_workflow_session_active(
+    session_id: str,
+    request: Request,
+) -> JSONResponse | None:
+    session = session_repository.get(session_id)
+    if session is None:
+        raise StarletteHTTPException(status_code=404)
+
+    if session.state == SessionState.EXPIRED:
+        return JSONResponse(
+            status_code=409,
+            content=create_error(
+                code="SESSION_EXPIRED",
+                message="This session has expired. Start a new session to continue.",
+                correlation_id=get_correlation_id(request),
+                retryable=False,
+            ).model_dump(),
+        )
+
+    if session.state in TERMINAL_AUDIO_STATES:
+        return JSONResponse(
+            status_code=409,
+            content=create_error(
+                code="SESSION_NOT_ACTIVE",
+                message="This session is no longer active.",
+                correlation_id=get_correlation_id(request),
+                retryable=False,
+            ).model_dump(),
+        )
+
+    return None
+
+
 @app.post("/sessions/{session_id}/workflow")
 def start_session_workflow(
     session_id: str,
     request: Request,
-    transcript: str = Query(..., min_length=1, max_length=4000)
+    transcript: str = Query(..., min_length=1, max_length=4000),
+    screen_context_enabled: bool = Query(default=False),
 ):
 
-    if session_repository.get(session_id) is None:
-        raise StarletteHTTPException(status_code=404)
+    inactive_response = _ensure_workflow_session_active(session_id, request)
+    if inactive_response is not None:
+        return inactive_response
 
     correlation_id = get_correlation_id(request)
+    response_payload: dict[str, Any] | None = None
+    events_to_record: list[tuple[str, Any]] = []
 
     with workflow_lock:
 
         existing = active_workflows.get(session_id)
+        if existing is not None:
+            existing.executor.check_for_expired_approvals()
 
         if existing and existing.plan.state.value not in {
             "succeeded", "failed", "cancelled"
@@ -1049,25 +1134,46 @@ def start_session_workflow(
             )
 
             if not reasoning.action_plan:
-                return {
+                response_payload = {
                     "session_id": session_id,
                     "correlation_id": correlation_id,
                     "status": "completed",
                     "requires_user_approval": False
                 }
+                events_to_record.append(
+                    ("workflow", _workflow_steps_payload("complete"))
+                )
+            else:
+                plan = build_workflow_plan(
+                    reasoning,
+                    session_id,
+                    correlation_id
+                )
 
-            plan = build_workflow_plan(
-                reasoning,
-                session_id,
-                correlation_id
-            )
+                gateway = WorkflowGateway(plan)
+                result = gateway.execute()
 
-            gateway = WorkflowGateway(plan)
-            result = gateway.execute()
+                active_workflows[session_id] = gateway
 
-            active_workflows[session_id] = gateway
-
-            return workflow_response(gateway, result)
+                response_payload = workflow_response(gateway, result)
+                pending_approvals = response_payload.get("pending_approvals") or []
+                if pending_approvals:
+                    events_to_record.append(
+                        ("workflow", _workflow_steps_payload("active"))
+                    )
+                    events_to_record.append(
+                        (
+                            "approval",
+                            _approval_event_payload(
+                                pending_approvals[0],
+                                screen_context_enabled=screen_context_enabled,
+                            ),
+                        )
+                    )
+                elif response_payload.get("status") == "succeeded":
+                    events_to_record.append(
+                        ("workflow", _workflow_steps_payload("complete"))
+                    )
 
         except (ValueError, KeyError, PermissionError):
 
@@ -1082,6 +1188,21 @@ def start_session_workflow(
                 status_code=400,
                 content=error.model_dump()
             )
+
+    if events_to_record:
+        with idempotency_lock:
+            current_session = session_repository.get(session_id)
+            if current_session is not None:
+                session_data = current_session.model_dump(mode="json")
+                for ev_type, ev_payload in events_to_record:
+                    record_event(
+                        session_id=session_id,
+                        event_type=ev_type,
+                        session_data=session_data,
+                        payload=ev_payload,
+                    )
+
+    return response_payload
 
 
 @app.get("/sessions/{session_id}/workflow")
@@ -1104,8 +1225,13 @@ def get_session_workflow(session_id: str):
 )
 def approve_session_workflow(
     session_id: str,
-    approval_id: str
+    approval_id: str,
+    request: Request,
 ):
+
+    inactive_response = _ensure_workflow_session_active(session_id, request)
+    if inactive_response is not None:
+        return inactive_response
 
     with workflow_lock:
 
@@ -1129,7 +1255,43 @@ def approve_session_workflow(
 
         result = gateway.approve(approval_id)
 
-        return workflow_response(gateway, result)
+        response_payload = workflow_response(gateway, result)
+
+    with idempotency_lock:
+        current_session = session_repository.get(session_id)
+        if current_session is not None:
+            session_data = current_session.model_dump(mode="json")
+            record_event(
+                session_id=session_id,
+                event_type="execution",
+                session_data=session_data,
+                payload={
+                    "message": "Approved action executed.",
+                    "approvalId": approval_id,
+                },
+            )
+            record_event(
+                session_id=session_id,
+                event_type="approval-decision",
+                session_data=session_data,
+                payload={
+                    "decision": "approved",
+                    "approvalId": approval_id,
+                },
+            )
+            next_approval_status = (
+                "active"
+                if response_payload.get("pending_approvals")
+                else "complete"
+            )
+            record_event(
+                session_id=session_id,
+                event_type="workflow",
+                session_data=session_data,
+                payload=_workflow_steps_payload(next_approval_status),
+            )
+
+    return response_payload
 
 
 @app.post(
@@ -1137,8 +1299,13 @@ def approve_session_workflow(
 )
 def reject_session_workflow(
     session_id: str,
-    approval_id: str
+    approval_id: str,
+    request: Request,
 ):
+
+    inactive_response = _ensure_workflow_session_active(session_id, request)
+    if inactive_response is not None:
+        return inactive_response
 
     with workflow_lock:
 
@@ -1162,4 +1329,26 @@ def reject_session_workflow(
 
         result = gateway.reject(approval_id)
 
-        return workflow_response(gateway, result)
+        response_payload = workflow_response(gateway, result)
+
+    with idempotency_lock:
+        current_session = session_repository.get(session_id)
+        if current_session is not None:
+            session_data = current_session.model_dump(mode="json")
+            record_event(
+                session_id=session_id,
+                event_type="approval-decision",
+                session_data=session_data,
+                payload={
+                    "decision": "rejected",
+                    "approvalId": approval_id,
+                },
+            )
+            record_event(
+                session_id=session_id,
+                event_type="workflow",
+                session_data=session_data,
+                payload=_workflow_steps_payload("rejected"),
+            )
+
+    return response_payload

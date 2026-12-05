@@ -1,5 +1,6 @@
 """End-to-end tests for Week 3 audio upload, transcription, and SSE TranscriptMessage streaming."""
 
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import struct
@@ -9,6 +10,7 @@ import pytest
 
 from app.main import (
     active_transcribers,
+    active_workflows,
     event_history,
     event_subscribers,
     idempotency_store,
@@ -41,6 +43,7 @@ def clean_backend_state():
     event_history.clear()
     event_subscribers.clear()
     active_transcribers.clear()
+    active_workflows.clear()
     session_audio_locks.clear()
     yield
     session_repository.sessions.clear()
@@ -48,6 +51,7 @@ def clean_backend_state():
     event_history.clear()
     event_subscribers.clear()
     active_transcribers.clear()
+    active_workflows.clear()
     session_audio_locks.clear()
 
 
@@ -324,3 +328,140 @@ def test_audio_upload_validation_errors_and_session_stop_cleanup(
         content=_make_pcm16(200),
     )
     assert stopped_res.status_code == 409
+
+
+def test_audio_to_workflow_to_approval_sse_and_browser_refresh_recovery(
+    authenticated_client,
+    monkeypatch,
+):
+    def create_consequential_transcriber(*args, **kwargs):
+        kwargs["script"] = "Move these files into the project folder"
+        return FakeTranscriber(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "FakeTranscriber", create_consequential_transcriber)
+
+    session_id = _create_started_session(authenticated_client)
+
+    audio_res = authenticated_client.post(
+        f"/sessions/{session_id}/audio?sample_rate=16000&channels=1",
+        content=_make_pcm16(duration_ms=1400),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert audio_res.status_code == 200
+    transcript_text = audio_res.json()["transcript"]
+    assert transcript_text == "Move these files into the project folder"
+
+    wf_res = authenticated_client.post(
+        f"/sessions/{session_id}/workflow",
+        params={"transcript": transcript_text, "screen_context_enabled": "true"},
+    )
+    assert wf_res.status_code == 200, wf_res.text
+    wf_body = wf_res.json()
+    assert wf_body["status"] == "awaiting_approval"
+    assert len(wf_body["pending_approvals"]) == 1
+    approval_id = wf_body["pending_approvals"][0]["approval_id"]
+
+    # Backend emitted workflow (approval=active) and approval events into event_history for SSE & refresh recovery.
+    history_types = [ev["event_type"] for ev in event_history[session_id]]
+    assert "transcript" in history_types
+    assert "workflow" in history_types
+    assert "approval" in history_types
+    approval_event = next(ev for ev in event_history[session_id] if ev["event_type"] == "approval")
+    assert approval_event["payload"]["approvalId"] == approval_id
+    assert approval_event["payload"]["screenContextEnabled"] is True
+
+    # GET /workflow returns the pending approval for browser refresh recovery.
+    get_wf_res = authenticated_client.get(f"/sessions/{session_id}/workflow")
+    assert get_wf_res.status_code == 200
+    assert get_wf_res.json()["pending_approvals"][0]["approval_id"] == approval_id
+
+    # Approving emits execution, approval-decision, and completed workflow events.
+    approve_res = authenticated_client.post(
+        f"/sessions/{session_id}/approvals/{approval_id}/approve"
+    )
+    assert approve_res.status_code == 200
+    assert approve_res.json()["status"] == "succeeded"
+    assert approve_res.json()["pending_approvals"] == []
+
+    post_history_types = [ev["event_type"] for ev in event_history[session_id]]
+    assert "execution" in post_history_types
+    assert "approval-decision" in post_history_types
+    assert post_history_types[-1] == "workflow"
+    assert event_history[session_id][-1]["payload"][-1] == {
+        "id": "approval",
+        "label": "Approval review",
+        "status": "complete",
+    }
+
+
+def test_expired_pending_approval_allows_new_workflow(authenticated_client):
+    session_id = _create_started_session(authenticated_client)
+
+    wf_res = authenticated_client.post(
+        f"/sessions/{session_id}/workflow",
+        params={"transcript": "Move these files into the project folder"},
+    )
+    assert wf_res.status_code == 200
+    approval_id = wf_res.json()["pending_approvals"][0]["approval_id"]
+
+    # Expire the pending approval TTL
+    gateway = active_workflows[session_id]
+    gateway.executor.pending_approvals[approval_id].expires_at = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+    )
+
+    # A new workflow request must expire the stale workflow instead of returning 409 forever.
+    next_wf_res = authenticated_client.post(
+        f"/sessions/{session_id}/workflow",
+        params={"transcript": "Delete files in directory"},
+    )
+    assert next_wf_res.status_code == 200, next_wf_res.text
+    assert next_wf_res.json()["status"] == "awaiting_approval"
+    assert next_wf_res.json()["pending_approvals"][0]["tool_name"] == "delete_files"
+
+
+def test_expired_session_rejects_workflow_and_approval_with_session_expired(
+    authenticated_client,
+):
+    session_id = _create_started_session(authenticated_client)
+
+    wf_res = authenticated_client.post(
+        f"/sessions/{session_id}/workflow",
+        params={"transcript": "Move these files into the project folder"},
+    )
+    assert wf_res.status_code == 200
+    approval_id = wf_res.json()["pending_approvals"][0]["approval_id"]
+
+    exp_res = authenticated_client.post(
+        f"/sessions/{session_id}/events",
+        json={"event_type": "expire"},
+    )
+    assert exp_res.status_code == 200
+    assert exp_res.json()["session"]["state"] == "expired"
+
+    wf_after = authenticated_client.post(
+        f"/sessions/{session_id}/workflow",
+        params={"transcript": "Delete files in directory"},
+    )
+    assert wf_after.status_code == 409
+    assert wf_after.json()["code"] == "SESSION_EXPIRED"
+
+    approve_after = authenticated_client.post(
+        f"/sessions/{session_id}/approvals/{approval_id}/approve"
+    )
+    assert approve_after.status_code == 409
+    assert approve_after.json()["code"] == "SESSION_EXPIRED"
+
+    reject_after = authenticated_client.post(
+        f"/sessions/{session_id}/approvals/{approval_id}/reject"
+    )
+    assert reject_after.status_code == 409
+    assert reject_after.json()["code"] == "SESSION_EXPIRED"
+
+    audio_after = authenticated_client.post(
+        f"/sessions/{session_id}/audio",
+        content=_make_pcm16(200),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert audio_after.status_code == 409
+    assert audio_after.json()["code"] == "SESSION_EXPIRED"

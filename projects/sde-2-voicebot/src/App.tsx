@@ -15,6 +15,8 @@ import { mockTranscript } from "./fixtures/transcript";
 import { MockLiveBackend, RealLiveBackend } from "./api/liveBackend";
 import {
   approveAction,
+  getSession,
+  getSessionEvents,
   getSessionWorkflow,
   getStreamToken,
   publishSessionEvent,
@@ -31,8 +33,55 @@ interface AppProps {
   backend?: MockLiveBackend | RealLiveBackend;
 }
 
+function mergeTranscriptMessage(
+  previousMessages: TranscriptMessage[],
+  incoming: TranscriptMessage
+): TranscriptMessage[] {
+  const existingIndex = previousMessages.findIndex(
+    (message) => message.id === incoming.id
+  );
+  if (existingIndex === -1) {
+    return [...previousMessages, incoming];
+  }
+
+  const existing = previousMessages[existingIndex];
+  if (existing.type === "final" && incoming.type === "interim") {
+    return previousMessages;
+  }
+
+  const shouldUpdate =
+    (existing.type === "interim" && incoming.type === "final") ||
+    incoming.revision > existing.revision ||
+    (incoming.revision === existing.revision &&
+      incoming.type === existing.type &&
+      (incoming.text !== existing.text ||
+        incoming.confidence !== existing.confidence ||
+        incoming.isRevised !== existing.isRevised));
+
+  if (!shouldUpdate) {
+    return previousMessages;
+  }
+
+  const updated = [...previousMessages];
+  updated[existingIndex] = incoming;
+  return updated;
+}
+
+function buildWorkflowStepsForState(
+  approvalStatus: "pending" | "active" | "complete" | "rejected",
+  reasoningStatus: "pending" | "active" | "complete" = "complete"
+): WorkflowStep[] {
+  return [
+    { id: "audio", label: "Capture audio", status: "complete" },
+    { id: "transcript", label: "Build transcript", status: "complete" },
+    { id: "reasoning", label: "Generate assistant response", status: reasoningStatus },
+    { id: "approval", label: "Approval review", status: approvalStatus },
+  ];
+}
+
 function App({ backend: injectedBackend }: AppProps = {}) {
   const [isSessionActive, setIsSessionActive] = useState(false);
+  const [isSessionExpired, setIsSessionExpired] = useState(false);
 
   const [recordingStatus, setRecordingStatus] =
     useState<AudioStatus>("idle");
@@ -150,9 +199,18 @@ function App({ backend: injectedBackend }: AppProps = {}) {
   const recordingStartVersion = useRef(0);
   const audioUploadVersion = useRef(0);
   const workflowStepsRef = useRef(workflowSteps);
+  const messagesRef = useRef(messages);
+  const isScreenContextEnabledRef = useRef(isScreenContextEnabled);
+  const executedApprovalIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     workflowStepsRef.current = workflowSteps;
   }, [workflowSteps]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+  useEffect(() => {
+    isScreenContextEnabledRef.current = isScreenContextEnabled;
+  }, [isScreenContextEnabled]);
   const approvalDialogRef = useRef<HTMLElement | null>(null);
 
   if (liveBackend.current === null) {
@@ -171,8 +229,22 @@ function App({ backend: injectedBackend }: AppProps = {}) {
 
     const unsubscribe = backend.subscribe((event, delivery) => {
       if (event.type === "session") {
-        setIsSessionActive(event.payload.status === "active");
+        const active = event.payload.status === "active";
+        const expired = Boolean(event.payload.expired);
+        setIsSessionActive(active);
+        setIsSessionExpired(expired);
         setSessionId(event.payload.sessionId);
+
+        if (!active && backend instanceof RealLiveBackend) {
+          window.sessionStorage.removeItem("voicebot.activeSessionId");
+          setPendingApprovalId(undefined);
+          setIsApprovalOpen(false);
+          if (expired) {
+            backend.disconnect();
+            setLiveConnectionStatus("disconnected");
+            setErrorMessage("This session has expired. Click Start Session to start a new session.");
+          }
+        }
       }
 
       setLastEventId(event.id);
@@ -180,37 +252,9 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       if (event.type === "workflow") {
         setWorkflowSteps(event.payload);
       } else if (event.type === "transcript") {
-        setMessages((previousMessages) => {
-          const incoming = event.payload;
-          const existingIndex = previousMessages.findIndex(
-            (message) => message.id === incoming.id
-          );
-          if (existingIndex === -1) {
-            return [...previousMessages, incoming];
-          }
-
-          const existing = previousMessages[existingIndex];
-          if (existing.type === "final" && incoming.type === "interim") {
-            return previousMessages;
-          }
-
-          const shouldUpdate =
-            (existing.type === "interim" && incoming.type === "final") ||
-            incoming.revision > existing.revision ||
-            (incoming.revision === existing.revision &&
-              incoming.type === existing.type &&
-              (incoming.text !== existing.text ||
-                incoming.confidence !== existing.confidence ||
-                incoming.isRevised !== existing.isRevised));
-
-          if (!shouldUpdate) {
-            return previousMessages;
-          }
-
-          const updated = [...previousMessages];
-          updated[existingIndex] = incoming;
-          return updated;
-        });
+        setMessages((previousMessages) =>
+          mergeTranscriptMessage(previousMessages, event.payload)
+        );
       } else if (event.type === "approval") {
         setApprovalScreenContextEnabled(event.payload.screenContextEnabled);
         setApprovalAction(event.payload.action || event.payload.message);
@@ -218,7 +262,7 @@ function App({ backend: injectedBackend }: AppProps = {}) {
           event.payload.reason || "This action requires your explicit approval."
         );
         setPendingApprovalId(event.payload.approvalId);
-        setIsApprovalOpen(true);
+        if (!delivery.replayed) setIsApprovalOpen(true);
       } else if (event.type === "approval-decision") {
         setApprovalDecision(
           event.payload.decision === "approved"
@@ -228,7 +272,11 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         setPendingApprovalId(undefined);
         setIsApprovalOpen(false);
       } else if (event.type === "execution") {
-        setExecutionCount((count) => count + 1);
+        const execKey = event.payload.approvalId || `event-${event.id}`;
+        if (!executedApprovalIdsRef.current.has(execKey)) {
+          executedApprovalIdsRef.current.add(execKey);
+          setExecutionCount((count) => count + 1);
+        }
       }
 
       if (delivery.replayed) {
@@ -251,6 +299,154 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       backend.disconnect();
     };
   }, []);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test" && !injectedBackend) return;
+
+    const backend = liveBackend.current;
+    if (!(backend instanceof RealLiveBackend)) return;
+
+    let cancelled = false;
+    const savedSessionId = window.sessionStorage.getItem("voicebot.activeSessionId");
+    if (!savedSessionId) return;
+
+    const restoreSession = async () => {
+      const sessionRes = await getSession(savedSessionId);
+      if (cancelled) return;
+
+      if (!sessionRes.success || !sessionRes.data) {
+        if (sessionRes.error?.statusCode === 404) {
+          window.sessionStorage.removeItem("voicebot.activeSessionId");
+        } else {
+          setErrorMessage(sessionRes.error?.message || "Unable to restore session.");
+        }
+        return;
+      }
+
+      if (sessionRes.data.status !== "active") {
+        window.sessionStorage.removeItem("voicebot.activeSessionId");
+        if (sessionRes.data.expired) {
+          setIsSessionExpired(true);
+          setIsSessionActive(false);
+          setSessionId(savedSessionId);
+          setErrorMessage("Your previous session expired. Click Start Session to start a new session.");
+        }
+        return;
+      }
+
+      setIsSessionExpired(false);
+      setSessionId(savedSessionId);
+      setIsSessionActive(true);
+      backend.setSessionId(savedSessionId);
+
+      const tokenRes = await getStreamToken(savedSessionId);
+      if (cancelled) return;
+
+      if (tokenRes.success && tokenRes.data?.stream_token) {
+        backend.setStreamToken(tokenRes.data.stream_token);
+      }
+
+      const eventsRes = await getSessionEvents(savedSessionId);
+      if (cancelled) return;
+
+      let restoredMessages: TranscriptMessage[] = [];
+      let restoredWorkflowSteps: WorkflowStep[] | null = null;
+      let restoredDecision = "";
+      let maxEventId = 0;
+
+      if (eventsRes.success && Array.isArray(eventsRes.data?.events)) {
+        for (const ev of eventsRes.data.events) {
+          if (typeof ev.event_id === "number" && ev.event_id > maxEventId) {
+            maxEventId = ev.event_id;
+          }
+          if (ev.event_type === "transcript" && ev.payload && typeof ev.payload === "object") {
+            restoredMessages = mergeTranscriptMessage(
+              restoredMessages,
+              ev.payload as TranscriptMessage
+            );
+          } else if (ev.event_type === "workflow" && Array.isArray(ev.payload)) {
+            restoredWorkflowSteps = ev.payload as WorkflowStep[];
+          } else if (ev.event_type === "execution" && ev.payload && typeof ev.payload === "object") {
+            const payloadObj = ev.payload as { approvalId?: string };
+            const execKey = payloadObj.approvalId || `event-${ev.event_id}`;
+            executedApprovalIdsRef.current.add(execKey);
+          } else if (ev.event_type === "approval-decision" && ev.payload && typeof ev.payload === "object") {
+            const decisionPayload = ev.payload as { decision?: string };
+            restoredDecision =
+              decisionPayload.decision === "approved"
+                ? "Approved"
+                : "Rejected: execution was not started";
+          } else if (ev.event_type === "approval") {
+            restoredDecision = "";
+          }
+        }
+
+        if (maxEventId > 0) {
+          setLastEventId(maxEventId);
+          backend.setLastEventId(maxEventId);
+        }
+        if (restoredMessages.length > 0) {
+          setMessages(restoredMessages);
+        }
+        if (executedApprovalIdsRef.current.size > 0) {
+          setExecutionCount(executedApprovalIdsRef.current.size);
+        }
+        if (restoredDecision) {
+          setApprovalDecision(restoredDecision);
+        }
+      }
+
+      const workflowRes = await getSessionWorkflow(savedSessionId);
+      if (cancelled) return;
+
+      const pending = workflowRes.success
+        ? workflowRes.data?.pending_approvals?.[0]
+        : undefined;
+
+      if (pending?.approval_id) {
+        setPendingApprovalId(pending.approval_id);
+        setApprovalAction(
+          pending.action_summary || "Execute the pending workflow action"
+        );
+        setApprovalReason(
+          `Backend workflow flagged this ${pending.risk_level || "sensitive"} tool action${pending.tool_name ? ` (${pending.tool_name})` : ""} for explicit approval.`
+        );
+        setApprovalScreenContextEnabled(isScreenContextEnabledRef.current);
+        setWorkflowSteps(buildWorkflowStepsForState("active"));
+        setIsApprovalOpen(true);
+      } else if (workflowRes.success && workflowRes.data?.status === "succeeded") {
+        setPendingApprovalId(undefined);
+        setIsApprovalOpen(false);
+        setApprovalDecision("Approved");
+        setWorkflowSteps(buildWorkflowStepsForState("complete"));
+      } else if (workflowRes.success && workflowRes.data?.status === "cancelled") {
+        setPendingApprovalId(undefined);
+        setIsApprovalOpen(false);
+        setApprovalDecision("Rejected: execution was not started");
+        setWorkflowSteps(buildWorkflowStepsForState("rejected"));
+      } else {
+        setPendingApprovalId(undefined);
+        setIsApprovalOpen(false);
+        if (restoredWorkflowSteps) {
+          setWorkflowSteps(restoredWorkflowSteps);
+        }
+      }
+
+      backend.connect();
+    };
+
+    void restoreSession().catch((error) => {
+      if (!cancelled) {
+        setErrorMessage(
+          error instanceof Error ? error.message : "Session recovery failed."
+        );
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [injectedBackend]);
 
   if (audioLifecycle.current === null) {
     audioLifecycle.current = new AudioLifecycle();
@@ -276,6 +472,7 @@ function App({ backend: injectedBackend }: AppProps = {}) {
   // Start a real session or create the mock session in tests.
   const handleStart = async () => {
     audioUploadVersion.current += 1;
+    executedApprovalIdsRef.current.clear();
     setIsTranscribing(false);
     setIsLoading(true);
     setErrorMessage("");
@@ -303,7 +500,16 @@ function App({ backend: injectedBackend }: AppProps = {}) {
     }
 
     if (liveBackend.current instanceof RealLiveBackend) {
+      setIsSessionExpired(false);
+      setMessages([]);
+      setExecutionCount(0);
+      setReplayedEventCount(0);
+      setLastEventId(0);
+      setApprovalDecision("");
+      setPendingApprovalId(undefined);
+      setIsApprovalOpen(false);
       setSessionId(response.data.sessionId);
+      window.sessionStorage.setItem("voicebot.activeSessionId", response.data.sessionId);
       setIsSessionActive(true);
       liveBackend.current.setSessionId(response.data.sessionId);
       const tokenRes = await getStreamToken(response.data.sessionId);
@@ -344,6 +550,8 @@ function App({ backend: injectedBackend }: AppProps = {}) {
     }
 
     setIsSessionActive(false);
+    window.sessionStorage.removeItem("voicebot.activeSessionId");
+    executedApprovalIdsRef.current.clear();
     setPendingApprovalId(undefined);
     setIsApprovalOpen(false);
     if (liveBackend.current instanceof MockLiveBackend) {
@@ -436,7 +644,7 @@ function App({ backend: injectedBackend }: AppProps = {}) {
   };
 
   const getLatestFinalizedTranscript = (): string => {
-    const finalized = messages.filter(
+    const finalized = messagesRef.current.filter(
       (message) => message.type === "final" && message.text.trim().length > 0
     );
     if (finalized.length === 0) {
@@ -447,6 +655,26 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       .reverse()
       .find((message) => message.speaker === "Student");
     return (latestStudent ?? finalized[finalized.length - 1]).text.trim();
+  };
+
+  const handleExpiredError = (error?: { code?: string; message?: string }) => {
+    if (error?.code !== "SESSION_EXPIRED") {
+      return false;
+    }
+
+    setIsSessionExpired(true);
+    setIsSessionActive(false);
+    setPendingApprovalId(undefined);
+    setIsApprovalOpen(false);
+    window.sessionStorage.removeItem("voicebot.activeSessionId");
+    if (liveBackend.current instanceof RealLiveBackend) {
+      liveBackend.current.disconnect();
+      setLiveConnectionStatus("disconnected");
+    }
+    setErrorMessage(
+      error.message || "This session has expired. Click Start Session to start a new session."
+    );
+    return true;
   };
 
   const applyPendingApproval = (approval: BackendApprovalRequest) => {
@@ -461,6 +689,69 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         `Backend workflow flagged this ${riskLabel} tool action${toolLabel} for explicit approval.`
       );
     }
+  };
+
+  const triggerWorkflowForTranscript = async (
+    targetSessionId: string,
+    transcriptText: string
+  ): Promise<boolean> => {
+    if (!(liveBackend.current instanceof RealLiveBackend)) {
+      return false;
+    }
+
+    const trimmed = transcriptText.trim();
+    if (!targetSessionId || !trimmed) {
+      return false;
+    }
+
+    setWorkflowSteps(buildWorkflowStepsForState("pending", "active"));
+    setIsLoading(true);
+    setErrorMessage("");
+    const screenEnabled = isScreenContextEnabledRef.current;
+    let workflowRes = await startSessionWorkflow(
+      targetSessionId,
+      trimmed,
+      screenEnabled
+    );
+
+    if (!workflowRes.success && workflowRes.error?.statusCode === 409) {
+      workflowRes = await getSessionWorkflow(targetSessionId);
+    }
+    setIsLoading(false);
+
+    if (!workflowRes.success || !workflowRes.data) {
+      if (!handleExpiredError(workflowRes.error)) {
+        setErrorMessage(
+          workflowRes.error?.message || "Unable to start backend workflow."
+        );
+      }
+      return false;
+    }
+
+    const pendingApproval = workflowRes.data.pending_approvals?.[0];
+    if (pendingApproval?.approval_id) {
+      applyPendingApproval(pendingApproval);
+      setApprovalDecision("");
+      setApprovalScreenContextEnabled(screenEnabled);
+      setWorkflowSteps(buildWorkflowStepsForState("active"));
+      setIsApprovalOpen(true);
+      return true;
+    }
+
+    if (
+      workflowRes.data.status === "completed" ||
+      workflowRes.data.status === "succeeded"
+    ) {
+      setPendingApprovalId(undefined);
+      setIsApprovalOpen(false);
+      setWorkflowSteps(buildWorkflowStepsForState("complete"));
+      return true;
+    }
+
+    setErrorMessage(
+      "Backend workflow did not return a pending approval ID or completed status."
+    );
+    return false;
   };
 
   const handleAdvanceWorkflow = async () => {
@@ -490,29 +781,8 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         return;
       }
 
-      setIsLoading(true);
-      setErrorMessage("");
-      const workflowRes = await startSessionWorkflow(sessionId, finalizedTranscript);
-      setIsLoading(false);
-
-      if (!workflowRes.success || !workflowRes.data) {
-        setErrorMessage(workflowRes.error?.message || "Unable to start backend workflow.");
-        return;
-      }
-
-      const pendingApproval = workflowRes.data.pending_approvals?.[0];
-      if (pendingApproval?.approval_id) {
-        applyPendingApproval(pendingApproval);
-      } else if (workflowRes.data.status === "completed") {
-        setPendingApprovalId(undefined);
-        await publishWorkflow(
-          workflowSteps.map((step) => ({ ...step, status: "complete" as const }))
-        );
-        return;
-      } else {
-        setErrorMessage("Backend workflow did not return a pending approval ID or completed status.");
-        return;
-      }
+      await triggerWorkflowForTranscript(sessionId, finalizedTranscript);
+      return;
     }
 
     const updatedSteps = workflowSteps.map((step, index) => {
@@ -559,11 +829,10 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       return;
     }
 
-    let resolvedApprovalId = pendingApprovalId;
     let resolvedAction = approvalAction;
     let resolvedReason = approvalReason;
 
-    if (!resolvedApprovalId) {
+    if (!pendingApprovalId) {
       setIsLoading(true);
       const existingWorkflow = await getSessionWorkflow(sessionId);
       let pendingApproval = existingWorkflow.data?.pending_approvals?.[0];
@@ -575,7 +844,11 @@ function App({ backend: injectedBackend }: AppProps = {}) {
           setErrorMessage("A finalized transcript is required before requesting backend approval.");
           return;
         }
-        const startedWorkflow = await startSessionWorkflow(sessionId, finalizedTranscript);
+        const startedWorkflow = await startSessionWorkflow(
+          sessionId,
+          finalizedTranscript,
+          isScreenContextEnabled
+        );
         if (!startedWorkflow.success || !startedWorkflow.data) {
           setIsLoading(false);
           setErrorMessage(startedWorkflow.error?.message || "Unable to retrieve backend approval.");
@@ -591,7 +864,6 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         return;
       }
 
-      resolvedApprovalId = pendingApproval.approval_id;
       if (pendingApproval.action_summary) {
         resolvedAction = pendingApproval.action_summary;
       }
@@ -603,20 +875,6 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       applyPendingApproval(pendingApproval);
     }
 
-    const response = await publishSessionEvent(sessionId, {
-      type: "approval",
-      payload: {
-        message: resolvedAction,
-        action: resolvedAction,
-        reason: resolvedReason,
-        screenContextEnabled: isScreenContextEnabled,
-        approvalId: resolvedApprovalId,
-      },
-    });
-    if (!response.success) {
-      setErrorMessage(response.error?.message || "Unable to request approval.");
-      return;
-    }
     setApprovalScreenContextEnabled(isScreenContextEnabled);
     setApprovalAction(resolvedAction);
     setApprovalReason(resolvedReason);
@@ -629,17 +887,25 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         setErrorMessage("No pending approval ID was found for this workflow.");
         return;
       }
+      const currentApprovalId = pendingApprovalId;
       setIsLoading(true);
-      const response = await approveAction(sessionId, pendingApprovalId);
+      const response = await approveAction(sessionId, currentApprovalId);
       setIsLoading(false);
       if (!response.success) {
-        setErrorMessage(response.error?.message || "Unable to approve action.");
+        if (!handleExpiredError(response.error)) {
+          setErrorMessage(response.error?.message || "Unable to approve action.");
+        }
         return;
       }
       setApprovalDecision("Approved");
-      setExecutionCount((count) => count + 1);
+      if (!executedApprovalIdsRef.current.has(currentApprovalId)) {
+        executedApprovalIdsRef.current.add(currentApprovalId);
+        setExecutionCount((count) => count + 1);
+      }
       setPendingApprovalId(undefined);
       setIsApprovalOpen(false);
+      setWorkflowSteps(buildWorkflowStepsForState("complete"));
+      return;
     } else if (liveBackend.current instanceof MockLiveBackend) {
       liveBackend.current.publish({
         type: "execution",
@@ -669,12 +935,16 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       const response = await rejectAction(sessionId, pendingApprovalId);
       setIsLoading(false);
       if (!response.success) {
-        setErrorMessage(response.error?.message || "Unable to reject action.");
+        if (!handleExpiredError(response.error)) {
+          setErrorMessage(response.error?.message || "Unable to reject action.");
+        }
         return;
       }
       setApprovalDecision("Rejected: execution was not started");
       setPendingApprovalId(undefined);
       setIsApprovalOpen(false);
+      setWorkflowSteps(buildWorkflowStepsForState("rejected"));
+      return;
     } else if (liveBackend.current instanceof MockLiveBackend) {
       liveBackend.current.publish({
         type: "approval-decision",
@@ -740,30 +1010,32 @@ function App({ backend: injectedBackend }: AppProps = {}) {
       }
 
       if (!response.success || !response.data) {
-        setErrorMessage(
-          response.error?.message || "Unable to transcribe recorded audio."
-        );
+        if (!handleExpiredError(response.error)) {
+          setErrorMessage(
+            response.error?.message || "Unable to transcribe recorded audio."
+          );
+        }
         return;
       }
 
-      const latestSteps = workflowStepsRef.current;
-      if (
-        response.data.transcript.trim() &&
-        latestSteps[1]?.id === "transcript" &&
-        latestSteps[1]?.status === "active"
-      ) {
-        await publishWorkflow(
-          latestSteps.map((step, index) => {
-            if (index <= 1) {
-              return { ...step, status: "complete" as const };
-            }
-            if (index === 2) {
-              return { ...step, status: "active" as const };
-            }
-            return step;
-          }),
-          sessionId
+      if (response.data.messages?.length) {
+        setMessages((previousMessages) =>
+          response.data!.messages.reduce(
+            (acc, msg) => mergeTranscriptMessage(acc, msg),
+            previousMessages
+          )
         );
+      }
+
+      const transcribedText =
+        response.data.transcript.trim() ||
+        [...(response.data.messages || [])]
+          .reverse()
+          .find((m) => m.type === "final" && m.text.trim())?.text.trim() ||
+        "";
+
+      if (transcribedText) {
+        await triggerWorkflowForTranscript(sessionId, transcribedText);
       }
     } catch (error) {
       setRecordingStatus("stopped");
@@ -782,9 +1054,9 @@ function App({ backend: injectedBackend }: AppProps = {}) {
   };
 
   // Add transcript message.
-  const handleAddMessage = () => {
+  const handleAddMessage = async () => {
     const newMessage: TranscriptMessage = {
-      id: Math.max(0, ...messages.map((message) => message.id)) + 1,
+      id: Math.max(0, ...messagesRef.current.map((message) => message.id)) + 1,
       speaker: "AI Assistant",
       text: "Here is another example of an AI-generated transcript message.",
       timestamp: new Date().toLocaleTimeString([], {
@@ -803,14 +1075,17 @@ function App({ backend: injectedBackend }: AppProps = {}) {
         payload: newMessage,
       });
     } else if (sessionId) {
-      void publishSessionEvent(sessionId, {
+      const response = await publishSessionEvent(sessionId, {
         type: "transcript",
         payload: newMessage,
-      }).then((response) => {
-        if (!response.success) {
-          setErrorMessage(response.error?.message || "Unable to publish transcript.");
-        }
       });
+      if (!response.success) {
+        setErrorMessage(response.error?.message || "Unable to publish transcript.");
+        return;
+      }
+      if (isSessionActive) {
+        await triggerWorkflowForTranscript(sessionId, newMessage.text);
+      }
     }
   };
 
@@ -863,26 +1138,15 @@ function App({ backend: injectedBackend }: AppProps = {}) {
           return;
         }
       }
-    }
 
-    const latestSteps = workflowStepsRef.current;
-    if (
-      isSessionActive &&
-      latestSteps[1]?.id === "transcript" &&
-      latestSteps[1]?.status === "active"
-    ) {
-      await publishWorkflow(
-        latestSteps.map((step, index) => {
-          if (index <= 1) {
-            return { ...step, status: "complete" as const };
-          }
-          if (index === 2) {
-            return { ...step, status: "active" as const };
-          }
-          return step;
-        }),
-        sessionId
-      );
+      const latestFinalized =
+        [...finalizedMessages]
+          .reverse()
+          .find((m) => m.speaker === "Student" && m.text.trim()) ??
+        finalizedMessages[finalizedMessages.length - 1];
+      if (isSessionActive && latestFinalized?.text.trim()) {
+        await triggerWorkflowForTranscript(sessionId, latestFinalized.text);
+      }
     }
   };
 
@@ -931,7 +1195,11 @@ function App({ backend: injectedBackend }: AppProps = {}) {
 
           <p>
             Session Status:{" "}
-            {isSessionActive ? "active" : "stopped"}
+            {isSessionActive
+              ? "active"
+              : isSessionExpired
+                ? "expired"
+                : "stopped"}
           </p>
           {sessionId && <p>Session ID: {sessionId}</p>}
 
@@ -957,7 +1225,13 @@ function App({ backend: injectedBackend }: AppProps = {}) {
             <p role="status">Session started successfully</p>
           )}
 
-          {!isSessionActive && (
+          {!isSessionActive && isSessionExpired && (
+            <p role="status">
+              Session expired. Click Start Session to start a new session.
+            </p>
+          )}
+
+          {!isSessionActive && !isSessionExpired && (
             <p role="status">Session stopped successfully</p>
           )}
         </section>
