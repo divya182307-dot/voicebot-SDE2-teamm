@@ -1,3 +1,4 @@
+
 import logging
 
 from app.gateways.audio_gateway import AudioGateway
@@ -128,7 +129,9 @@ class SessionPipeline:
             }
 
         except Exception:
-            logger.exception(
+            # Week 4: Log safe operational metadata only.
+            # Avoid logging exception details or sensitive payloads.
+            logger.error(
                 "Session pipeline failed",
                 extra=context,
             )

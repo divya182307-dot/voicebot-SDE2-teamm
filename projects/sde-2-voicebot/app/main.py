@@ -1,4 +1,4 @@
-
+﻿
 import io
 import uuid
 import json
@@ -55,6 +55,9 @@ for handler in logging.getLogger().handlers:
     handler.setFormatter(JSONFormatter())
 
 logger = logging.getLogger("voicebot")
+
+# Week 4: Prevent sensitive query parameters in access logs.
+logging.getLogger("uvicorn.access").disabled = True
 
 
 app = FastAPI(
@@ -165,7 +168,7 @@ def _extract_pcm_audio(
                 wav_width = wf.getsampwidth()
                 wav_rate = wf.getframerate()
                 pcm_frames = wf.readframes(wf.getnframes())
-        except wave.Error as exc:
+        except (wave.Error, EOFError) as exc:
             raise _AudioFormatError(
                 status_code=400,
                 code="INVALID_AUDIO_FORMAT",
@@ -1352,3 +1355,7 @@ def reject_session_workflow(
             )
 
     return response_payload
+# Week 4: OpenAPI request and response examples
+from app.openapi_examples import install_openapi_examples
+
+install_openapi_examples(app)

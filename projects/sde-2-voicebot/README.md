@@ -123,3 +123,44 @@ Errors use a standard response format containing:
 The application runs without external API credentials.
 
 Session data is stored using an in-memory repository.
+## Week 4 – Backend Hardening and Release Preparation
+
+### Implementation
+
+- Thread-safe session repository operations.
+- Concurrent-session isolation.
+- Malformed-request and truncated WAV handling.
+- SSE reconnect and missed-event replay.
+- Sensitive-data log protection.
+- OpenAPI request and response examples.
+- Operational runbook.
+- Automated test timeouts.
+
+### Test Evidence
+
+Command:
+
+`python -m pytest tests -v --timeout=20`
+
+Result: **320 tests passed.**
+
+### Local Demonstration Results
+
+- Backend startup: Successful.
+- Health check: Healthy.
+- Readiness check: Ready.
+- Mock mode: Verified.
+- Swagger documentation: Accessible.
+- Session creation, start, pause and resume: Successful.
+- SSE reconnect: Missed events replayed correctly.
+- Invalid request: HTTP 422 with typed error envelope and correlation ID.
+
+### Operational Documentation
+
+See [RUNBOOK.md](RUNBOOK.md) for setup, configuration, testing, troubleshooting and known limitations.
+
+### Release Verification Pending
+
+- Fresh-clone setup verification.
+- Final log-hygiene and OpenAPI accuracy verification.
+- Pull request reviews, CI and merge confirmation.
