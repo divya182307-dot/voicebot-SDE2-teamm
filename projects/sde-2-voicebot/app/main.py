@@ -57,8 +57,10 @@ for handler in logging.getLogger().handlers:
 logger = logging.getLogger("voicebot")
 
 # Week 4: Prevent sensitive query parameters in access logs.
+# Prevent HTTP request URLs from exposing transcripts or tokens.
 logging.getLogger("uvicorn.access").disabled = True
-
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 app = FastAPI(
     title="SDE 2 Voicebot Backend",
