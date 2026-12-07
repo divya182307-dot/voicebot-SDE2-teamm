@@ -255,12 +255,13 @@ def install_openapi_examples(app):
                             "finalizing an existing audio stream."
                         ),
                         "content": {
-                            "application/octet-stream": {
-                                "schema": {
-                                    "type": "string",
-                                    "format": "binary",
-                                }
-                            }
+                           "application/octet-stream": {
+    "schema": {
+        "type": "string",
+        "format": "binary",
+    },
+    "example": "\u0000\u0000\u0001\u0000",
+}
                         },
                     }
 

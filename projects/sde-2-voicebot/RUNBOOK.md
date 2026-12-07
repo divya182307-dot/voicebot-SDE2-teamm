@@ -152,3 +152,41 @@ Use synthetic data when testing and demonstrating the application.
 
 - Sessions and event histories use in-memory storage.
 - Restarting the backend clears in-memory
+## 15. Clean-Clone Verification
+
+**Verification date:** 6 December 2026
+
+**Environment:** Windows, Python 3.14
+
+**Verified branch:** Varshini-Week4-tests
+
+**Verified commit:** 494cfdd
+
+### Verification Results
+
+| Step | Outcome |
+|---|---|
+| Fresh Git clone | PASS |
+| Isolated virtual environment creation | PASS |
+| Dependency installation from requirements.txt | PASS |
+| Complete automated test suite | PASS |
+| Backend server startup on port 8001 | PASS |
+| GET /health | PASS |
+| GET /ready | PASS |
+| Swagger documentation | PASS |
+
+### Test Command
+
+`.\.venv\Scripts\python.exe -m pytest tests -q --timeout=20`
+
+### Actual Test Output
+
+`320 passed, 3 warnings, 188 subtests passed in 3.81s`
+
+### Conclusion
+
+The backend was successfully installed, tested and started from a fresh Git clone using an isolated Python environment. Health and readiness endpoints were verified successfully.
+
+The warnings were deprecation warnings and did not cause test failures.
+
+This verification applies to the commit listed above. Subsequent code review corrections require regression testing.
