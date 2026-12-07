@@ -281,3 +281,208 @@ def test_sensitive_access_logging_disabled():
     assert logging.getLogger(
         "uvicorn.access"
     ).disabled
+
+
+
+# Week 4 code review: successful-request log hygiene
+
+def test_normal_path_sensitive_payloads_are_not_logged(
+    client, caplog, capfd, monkeypatch
+):
+    import base64
+    import os
+
+    audio_marker = "PRIVATE_AUDIO_7319"
+    transcript_marker = "PRIVATE_TRANSCRIPT_7319"
+    screen_marker = "PRIVATE_SCREEN_7319"
+    api_key = "PRIVATE_API_KEY_7319"
+    token = "PRIVATE_TOKEN_7319"
+
+    audio_data = audio_marker.encode("ascii") * 320
+
+    monkeypatch.setenv("LOCAL_AUTH_TOKEN", token)
+    monkeypatch.setenv("OPENAI_API_KEY", api_key)
+
+    monkeypatch.setattr(
+        middleware, "auth_enabled", True
+    )
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Correlation-ID": "week4-log-review",
+    }
+
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO):
+
+        # Create an authenticated session.
+        response = client.post(
+            "/sessions",
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+        session_id = response.json()["session"]["id"]
+
+        # Start the session.
+        response = client.post(
+            f"/sessions/{session_id}/events",
+            json={"event_type": "start"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+        # Send actual binary audio through the audio gateway.
+        audio_response = client.post(
+            f"/sessions/{session_id}/audio",
+            params={
+                "sample_rate": 16000,
+                "channels": 1,
+                "finalize": True,
+            },
+            content=audio_data,
+            headers={
+                **headers,
+                "Content-Type": "application/octet-stream",
+            },
+        )
+
+        assert audio_response.status_code == 200
+
+        # Send transcript data through the event pipeline.
+        transcript_response = client.post(
+            f"/sessions/{session_id}/events",
+            json={
+                "type": "transcript",
+                "payload": {
+                    "text": transcript_marker,
+                    "is_final": True,
+                },
+            },
+            headers=headers,
+        )
+
+        assert transcript_response.status_code == 200
+
+        # Send synthetic screen context through the UI event
+        # interface. There is no separate screen upload route.
+        screen_response = client.post(
+            f"/sessions/{session_id}/events",
+            json={
+                "type": "workflow",
+                "payload": {
+                    "screen_text": screen_marker,
+                    "screenContextEnabled": True,
+                },
+            },
+            headers=headers,
+        )
+
+        assert screen_response.status_code == 200
+
+        # Exercise the actual session processing pipeline.
+        pipeline_response = client.post(
+            f"/sessions/{session_id}/run",
+            headers=headers,
+        )
+
+        assert pipeline_response.status_code == 200
+
+        # Send a synthetic transcript to the reasoning gateway.
+        reasoning_session = client.post(
+            "/sessions",
+            headers=headers,
+        )
+
+        assert reasoning_session.status_code == 200
+
+        reasoning_id = reasoning_session.json()["session"]["id"]
+
+        response = client.post(
+            f"/sessions/{reasoning_id}/events",
+            json={"event_type": "start"},
+            headers=headers,
+        )
+        assert response.status_code == 200
+
+        workflow_response = client.post(
+            f"/sessions/{reasoning_id}/workflow",
+            params={
+                "transcript": transcript_marker,
+                "screen_context_enabled": True,
+            },
+            headers=headers,
+        )
+
+        assert workflow_response.status_code == 200
+
+        # Obtain event history to determine a bounded SSE replay.
+        history_response = client.get(
+            f"/sessions/{session_id}/events",
+            headers=headers,
+        )
+
+        assert history_response.status_code == 200
+
+        history = history_response.json()["events"]
+        assert history
+
+        # Verify the sensitive synthetic payloads actually
+        # passed through the event system.
+        history_text = json.dumps(history)
+
+        assert transcript_marker in history_text
+        assert screen_marker in history_text
+
+        # Obtain a genuine session-scoped SSE token.
+        token_response = client.post(
+            f"/sessions/{session_id}/stream-token",
+            headers=headers,
+        )
+
+        assert token_response.status_code == 200
+
+        stream_token = token_response.json()["stream_token"]
+        assert stream_token
+
+        # Replay the events using stream-token authentication.
+        stream_response = client.get(
+            f"/sessions/{session_id}/events/stream",
+            params={
+                "stream_token": stream_token,
+                "max_events": len(history),
+            },
+        )
+
+        assert stream_response.status_code == 200
+        assert transcript_marker in stream_response.text
+        assert screen_marker in stream_response.text
+
+    captured = capfd.readouterr()
+
+    log_output = (
+        caplog.text
+        + captured.out
+        + captured.err
+    )
+
+    sensitive_values = [
+        audio_marker,
+        repr(audio_data),
+        audio_data.hex(),
+        base64.b64encode(audio_data).decode("ascii"),
+        transcript_marker,
+        screen_marker,
+        api_key,
+        token,
+        stream_token,
+    ]
+
+    # Ensure the logging test is not passing on empty logs.
+    assert log_output.strip()
+
+    for value in sensitive_values:
+        assert value not in log_output, (
+            "Sensitive information was found in logs"
+        )
