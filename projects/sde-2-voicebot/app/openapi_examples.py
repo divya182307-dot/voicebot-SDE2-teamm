@@ -177,6 +177,7 @@ PARAMETER_EXAMPLES = {
     "channels": 1,
     "finalize": True,
     "max_events": 3,
+    "timeout": 10,
     "timeout_seconds": 5,
     "screen_context_enabled": False,
     "stream_token": "example-token-not-valid",
