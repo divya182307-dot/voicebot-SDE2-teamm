@@ -10,6 +10,8 @@ on:
     branches:
       - main
       - develop
+    paths-ignore:
+      - '.github/workflows/**'
 
 jobs:
   test:
