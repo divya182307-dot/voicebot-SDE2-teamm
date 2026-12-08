@@ -5,7 +5,8 @@ on:
     branches:
       - integration-week1
       - integration-week2
-- develop
+      - develop
+
   pull_request:
     branches:
       - main
