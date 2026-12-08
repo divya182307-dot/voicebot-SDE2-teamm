@@ -14,6 +14,7 @@ Discovers and executes all test_* functions across:
 - test_prompt_injection
 - test_golden_reasoning
 - test_privacy_redaction_consent_and_latency
+- test_documentation_and_prompt_versions
 
 Zero external test runner dependencies required (works with standard Python or pytest).
 """
@@ -42,6 +43,7 @@ import test_observations_and_consent
 import test_prompt_injection
 import test_golden_reasoning
 import test_privacy_redaction_consent_and_latency
+import test_documentation_and_prompt_versions
 
 
 def run_all_tests():
@@ -59,6 +61,7 @@ def run_all_tests():
         ("Task 11: Prompt Injection Guardrail & FastAPI Endpoint Tests", test_prompt_injection),
         ("Task 12: Golden Test Set (Grounding, Injection Resistance, Sources, Privacy & Latency)", test_golden_reasoning),
         ("Task 13: Privacy, Redaction, Consent Revocation & Latency Instrumentation", test_privacy_redaction_consent_and_latency),
+        ("Task 14: Capture/Processing/Retention Docs & Prompt Version Recording", test_documentation_and_prompt_versions),
     ]
 
     total_run = 0

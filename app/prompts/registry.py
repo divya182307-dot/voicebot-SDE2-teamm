@@ -3,7 +3,8 @@ Prompt Registry & Version Catalog.
 Manages versioned prompts for AI Voice Co-Pilot.
 """
 
-from typing import Dict, List, Optional
+import hashlib
+from typing import Any, Dict, List, Optional
 from app.prompts.models import VersionedPrompt
 
 
@@ -49,6 +50,27 @@ class PromptRegistry:
         if name not in self._prompts:
             raise KeyError(f"Prompt '{name}' not found in registry.")
         return sorted(self._prompts[name].keys())
+
+    def get_prompt_catalog(self) -> List[Dict[str, Any]]:
+        """
+        Returns a structured, auditable record of all registered prompt versions,
+        including deterministic SHA-256 checksums of trusted system instructions.
+        """
+        catalog: List[Dict[str, Any]] = []
+        for name in sorted(self._prompts.keys()):
+            versions = sorted(self._prompts[name].keys())
+            latest = versions[-1] if versions else None
+            for version in versions:
+                prompt = self._prompts[name][version]
+                digest = hashlib.sha256(prompt.trusted_system_prompt.encode("utf-8")).hexdigest()
+                catalog.append({
+                    "name": prompt.name,
+                    "version": prompt.version,
+                    "is_latest": prompt.version == latest,
+                    "description": prompt.description,
+                    "sha256": digest,
+                })
+        return catalog
 
     def _load_default_prompts(self) -> None:
         """Initializes default production-oriented versioned prompts."""

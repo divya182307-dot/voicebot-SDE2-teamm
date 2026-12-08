@@ -102,6 +102,7 @@ def get_metrics():
             "multimodal_co_pilot": default_prompt_registry.list_versions("multimodal_co_pilot"),
             "agent_orchestrator": default_prompt_registry.list_versions("agent_orchestrator"),
             "active_version": engine.prompt_version,
+            "catalog": default_prompt_registry.get_prompt_catalog(),
         },
         "capture_enabled": capture_manager.is_capture_enabled,
         "consent_status": observation_manager.consent_status.value,
