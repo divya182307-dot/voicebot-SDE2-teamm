@@ -19,6 +19,7 @@ from app.schemas.context import BoundingBox, ContextItem, ContextType, ScreenCon
 from app.schemas.reasoning import ActionStep
 from app.prompt_injection import is_prompt_injection
 from app.prompts.registry import default_prompt_registry
+from app.reasoning.telemetry import LatencyTracker
 from app.vision.capture_adapter import CaptureNotAuthorizedException, ConsentWithdrawnException
 from app.vision.synthetic_frames import DEFAULT_FIXED_TIMESTAMP
 from app.vision.vision_adapter import RuleBasedSensitiveDataScanner
@@ -67,11 +68,7 @@ class ObservationManager:
         self._dropped_frames_count: int = 0
         self._consent_withdrawals_count: int = 0
         self._redacted_observations_count: int = 0
-        self._latency_samples_ms: Dict[str, List[float]] = {
-            "ingest_screen_frame": [],
-            "generate_grounded_answer": [],
-            "quarantine_observation": [],
-        }
+        self._latency = LatencyTracker()
 
         # Prompt Version Tracking
         try:
@@ -294,7 +291,7 @@ class ObservationManager:
             self._dropped_frames_count += 1
 
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        self._latency_samples_ms["ingest_screen_frame"].append(round(elapsed_ms, 4))
+        self._latency.record("ingest_screen_frame", elapsed_ms)
 
         return observation
 
@@ -384,7 +381,7 @@ class ObservationManager:
 
         if is_prompt_injection(query):
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-            self._latency_samples_ms["generate_grounded_answer"].append(round(elapsed_ms, 4))
+            self._latency.record("generate_grounded_answer", elapsed_ms)
             return GroundedAnswer(
                 query=query,
                 answer_text=(
@@ -483,7 +480,7 @@ class ObservationManager:
         # Honest "No Evidence" fallback
         if not has_evidence:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-            self._latency_samples_ms["generate_grounded_answer"].append(round(elapsed_ms, 4))
+            self._latency.record("generate_grounded_answer", elapsed_ms)
             return GroundedAnswer(
                 query=query,
                 answer_text=(
@@ -499,7 +496,7 @@ class ObservationManager:
 
         sources = [o.source for o in matched_obs]
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        self._latency_samples_ms["generate_grounded_answer"].append(round(elapsed_ms, 4))
+        self._latency.record("generate_grounded_answer", elapsed_ms)
         return GroundedAnswer(
             query=query,
             answer_text=answer_text,
@@ -569,7 +566,7 @@ class ObservationManager:
         src = obs.source.source_type.value
         app = obs.source.application_name or "unknown"
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        self._latency_samples_ms["quarantine_observation"].append(round(elapsed_ms, 4))
+        self._latency.record("quarantine_observation", elapsed_ms)
         return (
             f"<untrusted_observation id=\"{obs.observation_id}\" source=\"{src}\" app=\"{app}\">\n"
             f"{content}\n"
@@ -580,31 +577,10 @@ class ObservationManager:
     # Helper Methods & Latency Telemetry
     # -------------------------------------------------------------------------
 
-    def get_latency_metrics(self) -> Dict[str, Dict[str, float]]:
+    def get_latency_metrics(self) -> Dict[str, Dict[str, Any]]:
         """Returns per-operation latency statistics in milliseconds."""
-        summary: Dict[str, Dict[str, float]] = {}
-        for op_name, samples in self._latency_samples_ms.items():
-            if not samples:
-                summary[op_name] = {
-                    "count": 0,
-                    "last_ms": 0.0,
-                    "mean_ms": 0.0,
-                    "min_ms": 0.0,
-                    "max_ms": 0.0,
-                    "p95_ms": 0.0,
-                }
-            else:
-                ordered = sorted(samples)
-                p95_idx = min(len(ordered) - 1, int(len(ordered) * 0.95))
-                summary[op_name] = {
-                    "count": len(samples),
-                    "last_ms": round(samples[-1], 4),
-                    "mean_ms": round(sum(samples) / len(samples), 4),
-                    "min_ms": round(ordered[0], 4),
-                    "max_ms": round(ordered[-1], 4),
-                    "p95_ms": round(ordered[p95_idx], 4),
-                }
-        return summary
+        ops = ("ingest_screen_frame", "generate_grounded_answer", "quarantine_observation")
+        return {op: self._latency.get_summary(op) for op in ops}
 
     def get_metrics(self) -> Dict[str, Any]:
         """Returns observable operational metrics."""

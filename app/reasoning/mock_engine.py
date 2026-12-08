@@ -17,6 +17,7 @@ import uuid
 
 from app.prompt_injection import is_prompt_injection
 from app.prompts.registry import default_prompt_registry
+from app.reasoning.telemetry import LatencyTracker
 from app.schemas.common import ExecutionStatus, RiskLevel, SourceType
 from app.schemas.context import SourceReference
 from app.schemas.reasoning import ActionStep, ReasoningRequest, ReasoningResult
@@ -41,7 +42,7 @@ class DeterministicMockReasoningEngine:
         except KeyError:
             default_ver = "1.1.0"
         self._prompt_version: str = prompt_version or default_ver
-        self._latency_samples_ms: List[float] = []
+        self._latency = LatencyTracker()
 
     @property
     def prompt_version(self) -> str:
@@ -56,28 +57,9 @@ class DeterministicMockReasoningEngine:
 
     def get_latency_metrics(self) -> Dict[str, Any]:
         """Returns wall-clock latency instrumentation statistics in milliseconds."""
-        samples = self._latency_samples_ms
-        if not samples:
-            return {
-                "count": 0,
-                "last_ms": 0.0,
-                "mean_ms": 0.0,
-                "min_ms": 0.0,
-                "max_ms": 0.0,
-                "p95_ms": 0.0,
-                "prompt_version": self._prompt_version,
-            }
-        ordered = sorted(samples)
-        p95_idx = min(len(ordered) - 1, int(len(ordered) * 0.95))
-        return {
-            "count": len(samples),
-            "last_ms": round(samples[-1], 4),
-            "mean_ms": round(sum(samples) / len(samples), 4),
-            "min_ms": round(ordered[0], 4),
-            "max_ms": round(ordered[-1], 4),
-            "p95_ms": round(ordered[p95_idx], 4),
-            "prompt_version": self._prompt_version,
-        }
+        summary = self._latency.get_summary("reason")
+        summary["prompt_version"] = self._prompt_version
+        return summary
 
     def _compute_digest(self, request: ReasoningRequest) -> str:
         """
@@ -105,12 +87,8 @@ class DeterministicMockReasoningEngine:
         Executes deterministic multimodal reasoning on the given request
         while recording wall-clock execution latency telemetry.
         """
-        t_start = time.perf_counter()
-        try:
+        with self._latency.measure("reason"):
             return self._reason_internal(request)
-        finally:
-            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-            self._latency_samples_ms.append(elapsed_ms)
 
     def _reason_internal(self, request: ReasoningRequest) -> ReasoningResult:
         digest = self._compute_digest(request)

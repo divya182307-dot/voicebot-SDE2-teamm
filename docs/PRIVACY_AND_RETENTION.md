@@ -31,9 +31,13 @@ Capture is **disabled by default** across both `ScreenCaptureManager` (`app/visi
 5. **Prompt Injection Defense**:
    - `app/prompt_injection.py` (`is_prompt_injection`) rejects direct override/exfiltration attempts at `POST /api/reason` (HTTP 400), `DeterministicMockReasoningEngine.reason` (`user_intent="prompt_injection_blocked"`, `tool_call_required=False`), and `ObservationManager.generate_grounded_answer`.
    - `VersionedPrompt.render` and `ObservationManager.quarantine_observation_for_prompt` escape XML delimiter breakouts (`<system>`, `</untrusted_*>`) and wrap untrusted text inside `<untrusted_*>` delimiters.
-6. **Latency Instrumentation**:
-   - `DeterministicMockReasoningEngine.get_latency_metrics()` records wall-clock `time.perf_counter()` execution latency (`count`, `last_ms`, `mean_ms`, `min_ms`, `max_ms`, `p95_ms`) while preserving deterministic `ReasoningResult.processing_time_ms` for identical inputs.
-   - `ObservationManager.get_latency_metrics()` instruments `ingest_screen_frame`, `generate_grounded_answer`, and `quarantine_observation`, exposed via `get_metrics()["latency_ms"]` and `GET /api/metrics`.
+6. **Latency Instrumentation (`app/reasoning/telemetry.py` - `LatencyTracker`)**:
+   - Shared `LatencyTracker` records wall-clock `time.perf_counter()` execution latencies (`count`, `last_ms`, `mean_ms`, `min_ms`, `max_ms`, `p50_ms`, `p95_ms`, `p99_ms`) across:
+     - `DeterministicMockReasoningEngine.get_latency_metrics()` (while preserving deterministic `ReasoningResult.processing_time_ms` for identical inputs).
+     - `ObservationManager.get_latency_metrics()` (`ingest_screen_frame`, `generate_grounded_answer`, `quarantine_observation`), exposed via `get_metrics()["latency_ms"]`.
+     - `BoundedContextBuilder.get_latency_metrics()` (`build`).
+     - `LLMClientAdapter.get_latency_metrics()` (`generate`, `generate_structured`), exposed via `get_metrics()["latency_ms"]`.
+   - Aggregated live via `GET /api/metrics`.
 
 ## 3. What Is Retained & Consent Revocation
 
