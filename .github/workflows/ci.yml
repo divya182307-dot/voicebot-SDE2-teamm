@@ -1,0 +1,34 @@
+name: SDE-2 Voicebot CI
+
+on:
+  push:
+    branches: [main, develop, divya]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  test-and-demo:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify clean-clone test suite (pytest)
+        run: python -m pytest -v
+
+      - name: Verify standalone test runner
+        run: python tests/run_tests.py
+
+      - name: Verify end-to-end demo (normal and failure paths)
+        run: python demo.py

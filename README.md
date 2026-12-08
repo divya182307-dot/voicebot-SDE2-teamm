@@ -11,22 +11,31 @@ This module forms the reasoning, multimodal synthetic vision, prompt orchestrati
 
 ```text
 voicebot-SDE2-teamm/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                      # CI workflow (pytest, standalone runner, demo)
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                         # Live FastAPI backend & interactive web application
+│   ├── main.py                         # Live FastAPI backend (/api/reason, /api/metrics) & web UI
+│   ├── prompt_injection.py             # Direct & indirect prompt-injection detection guardrail
 │   ├── context/
 │   │   ├── __init__.py
-│   │   └── builder.py                  # BoundedContextBuilder (recency, relevance, token budget, stale filter)
+│   │   └── builder.py                  # BoundedContextBuilder (recency, relevance, budget, latency)
 │   ├── llm/
 │   │   ├── __init__.py
-│   │   └── client_adapter.py           # LLMClientAdapter (timeout, retry, structured validation)
+│   │   └── client_adapter.py           # LLMClientAdapter (timeout, retry, validation, latency)
+│   ├── observations/
+│   │   ├── __init__.py
+│   │   ├── manager.py                  # ObservationManager (dedupe, staleness, consent, redaction)
+│   │   └── models.py                   # Observation, GroundedAnswer, WorkflowProposal, ConsentStatus
 │   ├── prompts/
 │   │   ├── __init__.py
 │   │   ├── models.py                   # VersionedPrompt & RenderedPrompt definitions
-│   │   └── registry.py                 # PromptRegistry & registered prompt versions
+│   │   └── registry.py                 # PromptRegistry & versioned catalog with SHA-256 checksums
 │   ├── reasoning/
 │   │   ├── __init__.py
-│   │   └── mock_engine.py              # Deterministic mock reasoning engine (PRD Categories A-D)
+│   │   ├── mock_engine.py              # Deterministic mock reasoning engine (PRD Categories A-D)
+│   │   └── telemetry.py                # Shared LatencyTracker (count, min, mean, p50, p95, p99, max)
 │   ├── schemas/
 │   │   ├── __init__.py
 │   │   ├── common.py                   # Enums (RiskLevel, SourceType, ContextType, InputModality)
@@ -34,31 +43,43 @@ voicebot-SDE2-teamm/
 │   │   └── reasoning.py                # ReasoningRequest, ReasoningResult, ActionStep schemas
 │   └── vision/
 │       ├── __init__.py
-│       ├── capture_adapter.py          # Opt-in capture adapter with sampling & size limits
+│       ├── capture_adapter.py          # Opt-in capture adapter with consent revocation & limits
 │       ├── synthetic_frames.py         # ScreenCaptureManager with privacy enforcement
-│       └── vision_adapter.py           # OCR & vision adapter interface + deterministic engine
+│       └── vision_adapter.py           # OCR/vision adapter + RuleBasedSensitiveDataScanner
+├── docs/
+│   ├── PRIVACY_AND_RETENTION.md        # Capture, processing, redaction & retention specification
+│   ├── PROMPT_VERSIONS.md              # Recorded prompt version catalog & boundary rules
+│   ├── SCHEMAS.md                      # Canonical schema contracts
+│   ├── schemas_export.json             # Exported JSON schema definitions
+│   └── TEST_EVIDENCE.md                # Release-gate test, clean-clone & demo verification log
 ├── results/
 │   ├── test_server.ps1                 # Endpoint smoke test script
 │   └── view_results.html               # Interactive deliverables viewer & scorecard
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py                     # Pytest fixtures and mock test setups
-│   ├── run_tests.py                    # Standalone test runner (102/102 passing tests)
+│   ├── run_tests.py                    # Standalone test runner (134/134 passing tests)
 │   ├── test_bounded_context_builder.py # Recency, relevance, budget & stale filter tests (11 tests)
 │   ├── test_capture_and_vision_adapters.py # Opt-in, rate limiting, size & vision tests (15 tests)
+│   ├── test_day2_integration.py        # Complete end-to-end integration test
+│   ├── test_documentation_and_prompt_versions.py # Docs alignment & prompt catalog tests (3 tests)
+│   ├── test_golden_reasoning.py        # Week 4 golden set: grounding, injection, sources (8 tests)
 │   ├── test_llm_client_adapter.py      # Timeout, retry & structured validation tests (12 tests)
 │   ├── test_malformed_output.py        # Malformed output & schema error handling tests (13 tests)
-│   ├── test_day2_integration.py        # Complete end-to-end integration test
 │   ├── test_mock_reasoning.py          # Deterministic reasoning & safety tests (5 tests)
+│   ├── test_observations_and_consent.py # Observations, dedupe/stale & consent tests (11 tests)
+│   ├── test_privacy_redaction_consent_and_latency.py # Privacy, redaction, consent & latency (7 tests)
+│   ├── test_prompt_injection.py        # Injection detection & /api/reason guardrail tests (3 tests)
 │   ├── test_reasoning_validation.py    # Request & result validation test suite (33 tests)
-│   ├── test_synthetic_frames.py        # Privacy & synthetic capture tests (7 tests)
+│   ├── test_synthetic_frames.py        # Privacy & synthetic capture tests (8 tests)
 │   └── test_versioned_prompts.py       # Prompt isolation & injection defense tests (4 tests)
 ├── .gitignore                          # Python cache and temporary file exclusions
 ├── benchmark_cli.py                    # Voice, Text, and Performance benchmark CLI
-├── demo.py                             # Day 7 demonstration script (grounded response demo)
+├── demo.py                             # Release-gate E2E demo (normal path + failure scenarios)
 ├── demo_adapters.py                    # Opt-in capture & vision adapter terminal demo
 ├── demo_day2.py                        # Interactive terminal demonstration script
-├── README.md                           # Comprehensive Day 1–7 project documentation
+├── README.md                           # Project documentation, setup, & known limitations
+├── requirements.txt                    # Core Python dependencies
 └── run_server.py                       # Server runner for live execution engine
 ```
 
@@ -241,13 +262,63 @@ Defined and documented the core data contracts in `app/schemas/`:
 
 ---
 
-### 🧪 Running the Tests (102 Tests Passing)
+#### 📅 Week 3 & Week 4: Release Readiness, Grounding, Privacy & Telemetry
+
+1. **Observations & Consent Lifecycle (`app/observations/`)**:
+   - Timestamped, `SourceReference`-linked `Observation` objects from screen frames, `ContextItem`s, and voice utterances.
+   - Stale frame (`freshness_ttl_seconds=30.0`) and duplicate frame (SHA-256 hash) dropping from active context buffers.
+   - Honest `"no evidence"` `GroundedAnswer` fallback when supporting observations are missing or dropped, plus `WorkflowProposal` handoffs for Category C/D actions.
+   - Immediate in-memory buffer purge and `ConsentWithdrawnException` enforcement on `withdraw_consent()` / `opt_out()`.
+2. **Golden Test Set & Release-Gate Suites (`tests/`)**:
+   - `tests/test_golden_reasoning.py`: Golden grounding, honest `"no evidence"`, direct & indirect injection resistance, `SourceReference` provenance, privacy/redaction, and telemetry.
+   - `tests/test_privacy_redaction_consent_and_latency.py`: Default-deny privacy, `RuleBasedSensitiveDataScanner` redaction, consent revocation, and `LatencyTracker` coverage.
+   - `tests/test_prompt_injection.py`: Prompt-injection guardrail and FastAPI `/api/reason` + `/api/metrics` verification.
+   - `tests/test_documentation_and_prompt_versions.py`: Verifies `PromptRegistry.get_prompt_catalog()` checksums and documentation alignment.
+3. **Latency Instrumentation & Capture/Retention Docs**:
+   - Shared `LatencyTracker` (`app/reasoning/telemetry.py`) instrumenting `DeterministicMockReasoningEngine`, `ObservationManager`, `BoundedContextBuilder`, and `LLMClientAdapter`, exposed via `GET /api/metrics`.
+   - Full specification in [`docs/PRIVACY_AND_RETENTION.md`](docs/PRIVACY_AND_RETENTION.md), [`docs/PROMPT_VERSIONS.md`](docs/PROMPT_VERSIONS.md), and [`docs/TEST_EVIDENCE.md`](docs/TEST_EVIDENCE.md).
+   - GitHub Actions CI workflow at `.github/workflows/ci.yml`.
+
+---
+
+### 📦 Clean-Clone Setup & Final Demo
+
+```powershell
+git clone -b divya https://github.com/divya182307-dot/voicebot-SDE2-teamm.git
+cd voicebot-SDE2-teamm
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+
+# Run full test suites
+python -m pytest -v
+python tests/run_tests.py
+
+# Run complete release-gate demo (normal paths + failure scenarios)
+python demo.py
+```
+
+---
+
+### ⚠️ Known Limitations
+
+1. **Deterministic Mock Reasoning & Vision Backends**: `DeterministicMockReasoningEngine` and `DeterministicVisionAdapter` operate deterministically offline without live external LLM or cloud OCR API calls; integrating a live model provider requires plugging a concrete `BaseLLMProvider` / `BaseVisionAdapter` implementation.
+2. **Synthetic Screen Capture Provider**: `SyntheticCaptureProvider` generates deterministic frames for testing and demos; live desktop/OS screen capture requires attaching an OS-specific `BaseCaptureProvider`.
+3. **Rule-Based Guardrails & Redaction**: `app/prompt_injection.py` and `RuleBasedSensitiveDataScanner` rely on curated regex/phrase rules rather than ML classifiers, so novel obfuscated adversarial inputs or non-standard secret formats may require extending the pattern sets.
+4. **In-Memory Single-Process State**: Consent state, observation buffers, and `LatencyTracker` histograms live in process memory without persistent external storage or cross-worker shared state.
+
+---
+
+### 🧪 Running the Tests (134 Tests Passing)
 
 To run the complete automated test suite locally:
 
 ```powershell
+python -m pytest -v
 python tests/run_tests.py
 ```
+
+`tests/run_tests.py` runs all 14 automated suites (`134/134 PASSED`). See [`docs/TEST_EVIDENCE.md`](docs/TEST_EVIDENCE.md) for recorded test and demo verification logs.
 
 ```text
 ===========================================================================
