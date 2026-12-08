@@ -5,14 +5,13 @@ on:
     branches:
       - integration-week1
       - integration-week2
-      - develop
+- develop
   pull_request:
     branches:
       - main
       - develop
     paths-ignore:
       - '.github/workflows/**'
-
 jobs:
   test:
     runs-on: ubuntu-latest
