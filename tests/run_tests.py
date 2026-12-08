@@ -1,9 +1,18 @@
 """
-Standalone Test Runner for Day 2 Tasks.
+Standalone Test Runner for SDE-2 Automated Test Suite.
 Discovers and executes all test_* functions across:
 - test_synthetic_frames
 - test_mock_reasoning
 - test_versioned_prompts
+- test_day2_integration
+- test_reasoning_validation
+- test_capture_and_vision_adapters
+- test_bounded_context_builder
+- test_llm_client_adapter
+- test_malformed_output
+- test_observations_and_consent
+- test_prompt_injection
+- test_golden_reasoning
 
 Zero external test runner dependencies required (works with standard Python or pytest).
 """
@@ -28,6 +37,9 @@ import test_capture_and_vision_adapters
 import test_bounded_context_builder
 import test_llm_client_adapter
 import test_malformed_output
+import test_observations_and_consent
+import test_prompt_injection
+import test_golden_reasoning
 
 
 def run_all_tests():
@@ -41,6 +53,9 @@ def run_all_tests():
         ("Task 7: Bounded Context Builder (Recency, Relevance & Budget)", test_bounded_context_builder),
         ("Task 8: LLM Client Adapter (Timeout, Retry & Structured Output)", test_llm_client_adapter),
         ("Task 9: Malformed Output & Schema Error Handling Tests", test_malformed_output),
+        ("Task 10: Observations, Frame Deduplication/Staleness & Consent Withdrawal", test_observations_and_consent),
+        ("Task 11: Prompt Injection Guardrail & FastAPI Endpoint Tests", test_prompt_injection),
+        ("Task 12: Golden Test Set (Grounding, Injection Resistance, Sources, Privacy & Latency)", test_golden_reasoning),
     ]
 
     total_run = 0

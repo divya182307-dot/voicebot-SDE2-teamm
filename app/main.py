@@ -40,6 +40,7 @@ from app.vision.synthetic_frames import (
     SyntheticScenario,
 )
 from app.prompts.registry import default_prompt_registry
+from app.prompt_injection import is_prompt_injection
 from app.reasoning.mock_engine import DeterministicMockReasoningEngine
 
 
@@ -81,7 +82,22 @@ def health():
         "service": "SDE-2 Voicebot Engine",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "registered_prompts": default_prompt_registry.list_versions("multimodal_co_pilot"),
+        "active_prompt_version": engine.prompt_version,
         "capture_enabled_by_default": capture_manager.is_capture_enabled,
+    }
+
+
+@app.get("/api/metrics")
+def get_metrics():
+    """Returns reasoning latency instrumentation and prompt version telemetry."""
+    return {
+        "reasoning_latency_ms": engine.get_latency_metrics(),
+        "prompt_versions": {
+            "multimodal_co_pilot": default_prompt_registry.list_versions("multimodal_co_pilot"),
+            "agent_orchestrator": default_prompt_registry.list_versions("agent_orchestrator"),
+            "active_version": engine.prompt_version,
+        },
+        "capture_enabled": capture_manager.is_capture_enabled,
     }
 
 
@@ -90,6 +106,8 @@ def run_reasoning(request: ReasoningRequest):
     """
     Executes live deterministic reasoning on the validated ReasoningRequest.
     """
+    if is_prompt_injection(request.user_query):
+        raise HTTPException(status_code=400, detail="Prompt injection detected")
     try:
         result = engine.reason(request)
         return result

@@ -18,6 +18,7 @@ from app.vision.capture_adapter import (
     CaptureConfig,
     CaptureNotAuthorizedException,
     CaptureSizeLimitExceededException,
+    ConsentWithdrawnException,
     OptInCaptureAdapter,
     SamplingLimitExceededException,
     SyntheticCaptureProvider,
@@ -43,6 +44,7 @@ __all__ = [
     "BaseCaptureProvider",
     "SyntheticCaptureProvider",
     "CaptureNotAuthorizedException",
+    "ConsentWithdrawnException",
     "SamplingLimitExceededException",
     "CaptureSizeLimitExceededException",
     # OCR & Vision Adapter Interface
