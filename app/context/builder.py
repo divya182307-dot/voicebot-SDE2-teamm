@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
+from app.reasoning.telemetry import LatencyTracker
 from app.schemas.common import ContextType
 from app.schemas.context import ContextItem, ScreenContext
 
@@ -150,7 +151,7 @@ class BoundedContextResult(BaseModel):
 class BoundedContextBuilder:
     """
     Curates a prioritized, size-bounded set of context items from raw event streams.
-
+    
     Guarantees:
     1. Stale Filtering: Drops expired and superseded items according to configured TTLs.
     2. Recency & Relevance Selection: Combines semantic relevance, exponential time-decay recency,
@@ -162,6 +163,11 @@ class BoundedContextBuilder:
     def __init__(self, config: Optional[BoundedContextConfig] = None):
         self._config = config or BoundedContextConfig()
         self._pool: OrderedDict[str, ContextItem] = OrderedDict()
+        self._latency = LatencyTracker()
+
+    def get_latency_metrics(self) -> Dict[str, Any]:
+        """Returns wall-clock latency summary for context assembly."""
+        return self._latency.get_summary("build")
 
     @property
     def config(self) -> BoundedContextConfig:
@@ -279,7 +285,7 @@ class BoundedContextBuilder:
     ) -> Tuple[List[ContextItem], List[ContextItem]]:
         """
         Filters out items that have exceeded TTL or are superseded by newer items from same source.
-
+        
         Returns:
             Tuple of (fresh_items, stale_items)
         """
@@ -325,51 +331,52 @@ class BoundedContextBuilder:
         evaluation_time = now or datetime.now(timezone.utc)
         budget = token_budget if token_budget is not None else self._config.token_budget
 
-        candidate_items = list(self._pool.values())
+        with self._latency.measure("build"):
+            candidate_items = list(self._pool.values())
 
-        # If ScreenContext has OCR text, create candidate ContextItem if not present
-        if screen_context and screen_context.ocr_text:
-            sc_item_id = f"ctx-screen-{screen_context.capture_id[:16]}"
-            if sc_item_id not in self._pool:
-                sc_item = ContextItem(
-                    item_id=sc_item_id,
-                    context_type=ContextType.SCREEN_OCR,
-                    title=f"Screen OCR ({screen_context.application_name or 'Active Window'})",
-                    content=screen_context.ocr_text,
-                    relevance_score=0.95,
-                    timestamp=screen_context.timestamp,
-                )
-                candidate_items.append(sc_item)
+            # If ScreenContext has OCR text, create candidate ContextItem if not present
+            if screen_context and screen_context.ocr_text:
+                sc_item_id = f"ctx-screen-{screen_context.capture_id[:16]}"
+                if sc_item_id not in self._pool:
+                    sc_item = ContextItem(
+                        item_id=sc_item_id,
+                        context_type=ContextType.SCREEN_OCR,
+                        title=f"Screen OCR ({screen_context.application_name or 'Active Window'})",
+                        content=screen_context.ocr_text,
+                        relevance_score=0.95,
+                        timestamp=screen_context.timestamp,
+                    )
+                    candidate_items.append(sc_item)
 
-        # Step 1: Stale Filtering
-        fresh_items, stale_items = self.filter_stale_and_superseded(candidate_items, evaluation_time)
+            # Step 1: Stale Filtering
+            fresh_items, stale_items = self.filter_stale_and_superseded(candidate_items, evaluation_time)
 
-        # Step 2: Scoring and Ranking
-        scores: Dict[str, float] = {}
-        for item in fresh_items:
-            scores[item.item_id] = self.compute_composite_score(item, query, evaluation_time)
+            # Step 2: Scoring and Ranking
+            scores: Dict[str, float] = {}
+            for item in fresh_items:
+                scores[item.item_id] = self.compute_composite_score(item, query, evaluation_time)
 
-        # Rank items descending by composite score (highest first)
-        ranked_items = sorted(fresh_items, key=lambda it: scores[it.item_id], reverse=True)
+            # Rank items descending by composite score (highest first)
+            ranked_items = sorted(fresh_items, key=lambda it: scores[it.item_id], reverse=True)
 
-        # Step 3: Token Budget Fitting
-        selected: List[ContextItem] = []
-        discarded_budget: List[ContextItem] = []
-        accumulated_tokens = 0
+            # Step 3: Token Budget Fitting
+            selected: List[ContextItem] = []
+            discarded_budget: List[ContextItem] = []
+            accumulated_tokens = 0
 
-        for item in ranked_items:
-            if len(selected) >= self._config.max_items:
-                discarded_budget.append(item)
-                continue
+            for item in ranked_items:
+                if len(selected) >= self._config.max_items:
+                    discarded_budget.append(item)
+                    continue
 
-            item_tokens = TokenEstimator.estimate_item(item)
-            if accumulated_tokens + item_tokens <= budget:
-                selected.append(item)
-                accumulated_tokens += item_tokens
-            else:
-                discarded_budget.append(item)
+                item_tokens = TokenEstimator.estimate_item(item)
+                if accumulated_tokens + item_tokens <= budget:
+                    selected.append(item)
+                    accumulated_tokens += item_tokens
+                else:
+                    discarded_budget.append(item)
 
-        remaining = max(0, budget - accumulated_tokens)
+            remaining = max(0, budget - accumulated_tokens)
 
         return BoundedContextResult(
             selected_items=selected,

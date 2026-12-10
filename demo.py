@@ -3,6 +3,7 @@
 
 Default: Day 7 chunk-to-transcript streaming demo.
 Use --reasoning to run the original Day 2 reasoning demo.
+Use --release-gate to run the full Week 1-4 reasoning release-gate demo.
 """
 
 from __future__ import annotations
@@ -19,6 +20,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+
+    if args and args[0] == "--release-gate":
+        from demo_reasoning_release import main as release_main
+
+        release_main()
+        return 0
 
     if args and args[0] == "--reasoning":
         from demo_day2 import main as reasoning_main

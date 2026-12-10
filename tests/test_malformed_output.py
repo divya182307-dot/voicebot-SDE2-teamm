@@ -307,3 +307,4 @@ def test_llm_adapter_exhausted_retries_raises_detailed_exception():
     assert "Still not JSON." in exc.raw_output
     assert len(exc.validation_errors) == 2
     assert client.get_metrics()["failed_requests"] == 1
+

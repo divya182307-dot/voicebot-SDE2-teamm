@@ -112,7 +112,7 @@ class RuleBasedSensitiveDataScanner:
     def scan(cls, text: Optional[str]) -> Tuple[bool, List[str]]:
         """
         Scans text for sensitive patterns.
-
+        
         Returns:
             Tuple of (contains_sensitive_data: bool, detected_categories: List[str])
         """
@@ -149,7 +149,7 @@ class BaseVisionAdapter(ABC):
     def extract_text(self, image_input: Union[bytes, str, ScreenContext]) -> OCRResult:
         """
         Extracts textual content, confidence scores, and sensitive flags from image input.
-
+        
         Args:
             image_input: Raw image bytes, base64-encoded image string, or a ScreenContext.
         """
@@ -179,7 +179,7 @@ class BaseVisionAdapter(ABC):
 class DeterministicVisionAdapter(BaseVisionAdapter):
     """
     Deterministic Vision & OCR Adapter for high-speed testing and reproducible environments.
-
+    
     Guarantees:
     - 100% Deterministic: Identical input always yields identical OCR and visual analysis.
     - Privacy Enforcement: Scans extracted text with RuleBasedSensitiveDataScanner for Section 19 compliance.
@@ -227,7 +227,7 @@ class DeterministicVisionAdapter(BaseVisionAdapter):
         """
         start = time.perf_counter()
         text, _, _, confidence = self._resolve_raw_text(image_input)
-
+        
         words = text.split()
         lines = [ln for ln in text.splitlines() if ln.strip()]
 
@@ -298,3 +298,4 @@ class DeterministicVisionAdapter(BaseVisionAdapter):
         context.ocr_confidence = analysis.ocr.confidence
         context.contains_sensitive_data = analysis.contains_sensitive_data
         return context
+

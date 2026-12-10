@@ -3,6 +3,7 @@ Reasoning and Orchestration Package.
 """
 
 from app.reasoning.mock_engine import DeterministicMockReasoningEngine
+from app.reasoning.telemetry import LatencyTracker
 from app.llm.client_adapter import (
     LLMClientAdapter,
     LLMClientConfig,
@@ -14,6 +15,7 @@ from app.llm.client_adapter import (
 
 __all__ = [
     "DeterministicMockReasoningEngine",
+    "LatencyTracker",
     "LLMClientAdapter",
     "LLMClientConfig",
     "LLMException",

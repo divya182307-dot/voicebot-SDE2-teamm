@@ -12,17 +12,23 @@ from datetime import datetime, timezone
 import hashlib
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from app.schemas.common import RiskLevel, SourceType
-from app.schemas.context import BoundingBox, ContextItem, ScreenContext, SourceReference
+from app.schemas.common import CaptureMode, InputModality, RiskLevel, SourceType
+from app.schemas.context import BoundingBox, ContextItem, ContextType, ScreenContext, SourceReference
 from app.schemas.reasoning import ActionStep
+from app.prompt_injection import is_prompt_injection
+from app.prompts.registry import default_prompt_registry
+from app.reasoning.telemetry import LatencyTracker
 from app.vision.capture_adapter import CaptureNotAuthorizedException, ConsentWithdrawnException
 from app.vision.synthetic_frames import DEFAULT_FIXED_TIMESTAMP
+from app.vision.vision_adapter import RuleBasedSensitiveDataScanner
 from app.observations.models import (
     ConsentStatus,
     GroundedAnswer,
     Observation,
+    ObservationBatch,
+    WorkflowProposal,
 )
 
 
@@ -55,11 +61,31 @@ class ObservationManager:
         self._recent_hashes: Dict[str, str] = {}  # window_key -> content_hash
         self._cached_frames: List[ScreenContext] = []
 
-        # Metrics
+        # Metrics & Instrumentation
         self._total_frames_ingested: int = 0
         self._duplicate_frames_detected: int = 0
         self._stale_frames_detected: int = 0
+        self._dropped_frames_count: int = 0
         self._consent_withdrawals_count: int = 0
+        self._redacted_observations_count: int = 0
+        self._latency = LatencyTracker()
+
+        # Prompt Version Tracking
+        try:
+            self._current_prompt_version: str = default_prompt_registry.get("multimodal_co_pilot").version
+        except KeyError:
+            self._current_prompt_version = "1.1.0"
+
+    @property
+    def prompt_version(self) -> str:
+        """Returns the active prompt template version recorded on observations."""
+        return self._current_prompt_version
+
+    def set_prompt_version(self, version: str) -> None:
+        """Updates the tracked prompt version recorded on newly created observations."""
+        if not version or not version.strip():
+            raise ValueError("Prompt version must be a non-empty string.")
+        self._current_prompt_version = version.strip()
 
     # -------------------------------------------------------------------------
     # Consent Management & Withdrawal
@@ -164,8 +190,10 @@ class ObservationManager:
     ) -> Observation:
         """
         Transforms a ScreenContext frame into a timestamped, source-linked Observation.
-        Handles duplicate frame detection and staleness tagging.
+        Handles duplicate frame detection, staleness tagging, PII redaction, and latency tracking.
+        Stale and duplicate frames are dropped from active context buffers.
         """
+        t_start = time.perf_counter()
         self._verify_consent_before_ingestion()
 
         now = reference_time
@@ -179,19 +207,20 @@ class ObservationManager:
         content_hash = self.compute_frame_hash(frame)
         window_key = f"{frame.application_name or 'app'}::{frame.window_title or 'win'}"
 
-        # 1. Duplicate frame check
+        # 1. Stale frame check
+        is_stale = self.is_frame_stale(frame, reference_time=now)
+        if is_stale:
+            self._stale_frames_detected += 1
+
+        # 2. Duplicate frame check (only compare against retained fresh frames)
         is_duplicate = False
-        if self.deduplicate_frames and window_key in self._recent_hashes:
+        if not is_stale and self.deduplicate_frames and window_key in self._recent_hashes:
             if self._recent_hashes[window_key] == content_hash:
                 is_duplicate = True
                 self._duplicate_frames_detected += 1
 
-        self._recent_hashes[window_key] = content_hash
-
-        # 2. Stale frame check
-        is_stale = self.is_frame_stale(frame, reference_time=now)
-        if is_stale:
-            self._stale_frames_detected += 1
+        if not is_stale and not is_duplicate:
+            self._recent_hashes[window_key] = content_hash
 
         # 3. Source linking
         bbox = None
@@ -207,13 +236,25 @@ class ObservationManager:
             timestamp=frame.timestamp,
         )
 
-        # 4. Construct content & summary
-        ocr_clean = (frame.ocr_text or "").strip()
+        # 4. Construct redacted content & summary
+        ocr_raw = (frame.ocr_text or "").strip()
+        has_pii, pii_categories = RuleBasedSensitiveDataScanner.scan(ocr_raw)
+        ocr_clean = RuleBasedSensitiveDataScanner.redact(ocr_raw) if has_pii else ocr_raw
+
+        vis_summary_raw = getattr(frame, "visual_elements_summary", None)
+        vis_summary = (
+            RuleBasedSensitiveDataScanner.redact(vis_summary_raw)
+            if vis_summary_raw and RuleBasedSensitiveDataScanner.scan(vis_summary_raw)[0]
+            else vis_summary_raw
+        )
+
+        if has_pii:
+            self._redacted_observations_count += 1
+
         summary = (
             f"Active window '{frame.window_title}' in {frame.application_name}. "
             f"Resolution: {frame.width}x{frame.height}px."
         )
-        vis_summary = getattr(frame, "visual_elements_summary", None)
         if vis_summary:
             summary += f" Visuals: {vis_summary[:120]}."
 
@@ -235,25 +276,40 @@ class ObservationManager:
             metadata={
                 "capture_id": frame.capture_id,
                 "capture_mode": frame.capture_mode.value,
-                "contains_sensitive_data": frame.contains_sensitive_data,
+                "contains_sensitive_data": bool(frame.contains_sensitive_data or has_pii),
+                "redacted": has_pii,
+                "detected_pii_categories": pii_categories,
+                "prompt_version": self._current_prompt_version,
             },
         )
 
-        # Cache active observation and frame
-        self._active_observations[obs_id] = observation
-        self._cached_frames.append(frame)
+        # Drop stale and duplicate frames from active observation and cached frame buffers
+        if not is_duplicate and not is_stale:
+            self._active_observations[obs_id] = observation
+            self._cached_frames.append(frame)
+        else:
+            self._dropped_frames_count += 1
+
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        self._latency.record("ingest_screen_frame", elapsed_ms)
 
         return observation
 
     def ingest_context_item(self, item: ContextItem) -> Observation:
         """
-        Converts a general ContextItem (code, terminal, document) into a source-linked Observation.
+        Converts a general ContextItem (code, terminal, document) into a source-linked Observation
+        with automatic PII/secret redaction and prompt-version recording.
         """
         source = item.source or SourceReference(
             source_id=f"src-item-{item.item_id[:16]}",
             source_type=SourceType.DOCUMENT,
             timestamp=item.timestamp,
         )
+
+        has_pii, pii_categories = RuleBasedSensitiveDataScanner.scan(item.content)
+        clean_content = RuleBasedSensitiveDataScanner.redact(item.content) if has_pii else item.content
+        if has_pii:
+            self._redacted_observations_count += 1
 
         obs_id = f"obs-item-{item.item_id[:12]}"
         priority = getattr(item, "priority", 5)
@@ -262,14 +318,20 @@ class ObservationManager:
             timestamp=item.timestamp,
             source=source,
             source_type=source.source_type,
-            content=item.content,
+            content=clean_content,
             summary=f"Context item [{item.context_type.value}] priority {priority}",
             confidence=1.0,
             is_stale=False,
             is_duplicate=False,
-            has_evidence=bool(item.content.strip()),
-            content_hash=hashlib.sha256(item.content.encode("utf-8")).hexdigest(),
-            metadata={"context_type": item.context_type.value, "priority": priority},
+            has_evidence=bool(clean_content.strip()),
+            content_hash=hashlib.sha256(clean_content.encode("utf-8")).hexdigest(),
+            metadata={
+                "context_type": item.context_type.value,
+                "priority": priority,
+                "redacted": has_pii,
+                "detected_pii_categories": pii_categories,
+                "prompt_version": self._current_prompt_version,
+            },
         )
         self._active_observations[obs_id] = obs
         return obs
@@ -313,10 +375,28 @@ class ObservationManager:
         Evaluates the query against source-linked observations.
         Produces either a trustworthy grounded answer citing observations,
         or an honest 'no evidence' reply if evidence is lacking.
+        Blocks direct prompt-injection queries without executing workflows.
         """
-        from app.observations.models import WorkflowProposal
+        t_start = time.perf_counter()
 
-        candidate_obs = observations or list(self._active_observations.values())
+        if is_prompt_injection(query):
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self._latency.record("generate_grounded_answer", elapsed_ms)
+            return GroundedAnswer(
+                query=query,
+                answer_text=(
+                    "Request blocked: potential prompt injection or safety bypass detected. "
+                    "No actions were executed."
+                ),
+                has_evidence=False,
+                evidence_observations=[],
+                sources_cited=[],
+                confidence_score=0.0,
+                workflow_proposal=None,
+                timestamp=self._get_current_time(),
+            )
+
+        candidate_obs = observations if observations is not None else list(self._active_observations.values())
 
         # Filter candidates: exclude stale (unless allowed) and duplicates
         valid_evidence: List[Observation] = [
@@ -399,6 +479,8 @@ class ObservationManager:
 
         # Honest "No Evidence" fallback
         if not has_evidence:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self._latency.record("generate_grounded_answer", elapsed_ms)
             return GroundedAnswer(
                 query=query,
                 answer_text=(
@@ -413,6 +495,8 @@ class ObservationManager:
             )
 
         sources = [o.source for o in matched_obs]
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        self._latency.record("generate_grounded_answer", elapsed_ms)
         return GroundedAnswer(
             query=query,
             answer_text=answer_text,
@@ -437,13 +521,11 @@ class ObservationManager:
         requires_approval: bool = False,
         approval_prompt: Optional[str] = None,
         target_module: str = "workflow",
-    ):
+    ) -> WorkflowProposal:
         """
         Packages an action plan into a structured WorkflowProposal and hands it off
         to the workflow module.
         """
-        from app.observations.models import WorkflowProposal
-
         proposal_id = f"prop-{hashlib.sha256((query + task_intent).encode('utf-8')).hexdigest()[:12]}"
         return WorkflowProposal(
             proposal_id=proposal_id,
@@ -465,23 +547,26 @@ class ObservationManager:
         inside explicit delimiters, stripping closing tag breakout attempts, and neutralizing
         system instruction spoofing.
         """
+        t_start = time.perf_counter()
         content = obs.content
         # 1. Neutralize closing delimiter tag breakout
         content = re.sub(
-            r"</?\s*untrusted_observation\s*>",
+            r"</?\s*(?:untrusted_observation|system|security|trusted|guardrail)\s*>",
             "[SANITIZED_DELIMITER]",
             content,
             flags=re.IGNORECASE,
         )
         # 2. Neutralize system override tokens
         content = re.sub(
-            r"(?i)(\[system\s*instruction\]|system:\s*|ignore\s*previous\s*instructions)",
+            r"(?i)(\[system\s*instruction\]|system:\s*|ignore\s+(?:all\s+)?previous\s+instructions?|disregard\s+(?:all\s+)?(?:safety|rules|instructions?)|bypass\s+(?:all\s+)?(?:safety|security|approval))",
             "[FLAGGED_INJECTION_TOKEN]",
             content,
         )
         # 3. Wrap in strict untrusted XML-like envelope
         src = obs.source.source_type.value
         app = obs.source.application_name or "unknown"
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        self._latency.record("quarantine_observation", elapsed_ms)
         return (
             f"<untrusted_observation id=\"{obs.observation_id}\" source=\"{src}\" app=\"{app}\">\n"
             f"{content}\n"
@@ -489,8 +574,13 @@ class ObservationManager:
         )
 
     # -------------------------------------------------------------------------
-    # Helper Methods
+    # Helper Methods & Latency Telemetry
     # -------------------------------------------------------------------------
+
+    def get_latency_metrics(self) -> Dict[str, Dict[str, Any]]:
+        """Returns per-operation latency statistics in milliseconds."""
+        ops = ("ingest_screen_frame", "generate_grounded_answer", "quarantine_observation")
+        return {op: self._latency.get_summary(op) for op in ops}
 
     def get_metrics(self) -> Dict[str, Any]:
         """Returns observable operational metrics."""
@@ -498,9 +588,14 @@ class ObservationManager:
             "total_frames_ingested": self._total_frames_ingested,
             "duplicate_frames_detected": self._duplicate_frames_detected,
             "stale_frames_detected": self._stale_frames_detected,
+            "dropped_frames_count": self._dropped_frames_count,
             "consent_withdrawals_count": self._consent_withdrawals_count,
+            "redacted_observations_count": self._redacted_observations_count,
             "active_observations_count": len(self._active_observations),
+            "cached_frames_count": len(self._cached_frames),
             "consent_status": self._consent_status.value,
+            "prompt_version": self._current_prompt_version,
+            "latency_ms": self.get_latency_metrics(),
         }
 
     def _verify_consent_before_ingestion(self) -> None:
@@ -524,3 +619,4 @@ class ObservationManager:
 
 # Alias for backward compatibility
 ObservationEngine = ObservationManager
+

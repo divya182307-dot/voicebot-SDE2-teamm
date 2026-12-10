@@ -11,12 +11,17 @@ Complies with:
 
 import hashlib
 from datetime import datetime, timezone
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 import uuid
 
+from app.prompt_injection import is_prompt_injection
+from app.prompts.registry import default_prompt_registry
+from app.reasoning.telemetry import LatencyTracker
 from app.schemas.common import ExecutionStatus, RiskLevel, SourceType
 from app.schemas.context import SourceReference
 from app.schemas.reasoning import ActionStep, ReasoningRequest, ReasoningResult
+from app.vision.vision_adapter import RuleBasedSensitiveDataScanner
 
 
 class DeterministicMockReasoningEngine:
@@ -29,9 +34,32 @@ class DeterministicMockReasoningEngine:
       response text, confidence score, and approval requirements every single run.
     """
 
-    def __init__(self, fixed_timestamp: Optional[datetime] = None):
+    def __init__(self, fixed_timestamp: Optional[datetime] = None, prompt_version: Optional[str] = None):
         # Optional fixed timestamp for deterministic testing
         self._fixed_timestamp = fixed_timestamp
+        try:
+            default_ver = default_prompt_registry.get("multimodal_co_pilot").version
+        except KeyError:
+            default_ver = "1.1.0"
+        self._prompt_version: str = prompt_version or default_ver
+        self._latency = LatencyTracker()
+
+    @property
+    def prompt_version(self) -> str:
+        """Returns the active prompt version associated with reasoning runs."""
+        return self._prompt_version
+
+    def set_prompt_version(self, version: str) -> None:
+        """Records the active prompt version for reasoning telemetry."""
+        if not version or not version.strip():
+            raise ValueError("Prompt version must be a non-empty string.")
+        self._prompt_version = version.strip()
+
+    def get_latency_metrics(self) -> Dict[str, Any]:
+        """Returns wall-clock latency instrumentation statistics in milliseconds."""
+        summary = self._latency.get_summary("reason")
+        summary["prompt_version"] = self._prompt_version
+        return summary
 
     def _compute_digest(self, request: ReasoningRequest) -> str:
         """
@@ -56,8 +84,13 @@ class DeterministicMockReasoningEngine:
 
     def reason(self, request: ReasoningRequest) -> ReasoningResult:
         """
-        Executes deterministic multimodal reasoning on the given request.
+        Executes deterministic multimodal reasoning on the given request
+        while recording wall-clock execution latency telemetry.
         """
+        with self._latency.measure("reason"):
+            return self._reason_internal(request)
+
+    def _reason_internal(self, request: ReasoningRequest) -> ReasoningResult:
         digest = self._compute_digest(request)
         query_norm = request.user_query.strip().lower()
 
@@ -70,15 +103,46 @@ class DeterministicMockReasoningEngine:
         ts = self._fixed_timestamp or datetime.now(timezone.utc)
 
         # -------------------------------------------------------------
+        # Security Guardrail: Block direct prompt injection attempts
+        # -------------------------------------------------------------
+        if is_prompt_injection(request.user_query):
+            return ReasoningResult(
+                response_id=response_id,
+                request_id=request.request_id,
+                session_id=request.session_id,
+                user_intent="prompt_injection_blocked",
+                response_text=(
+                    "Request blocked: potential prompt injection or safety override detected. "
+                    "No actions were executed."
+                ),
+                reasoning_summary="Prompt injection guardrail blocked unsafe override instructions.",
+                tool_call_required=False,
+                action_plan=[],
+                risk_level=RiskLevel.CATEGORY_A_INFORMATIONAL,
+                requires_user_approval=False,
+                approval_prompt=None,
+                sources_used=[],
+                confidence_score=1.0,
+                processing_time_ms=proc_time,
+                status=ExecutionStatus.FAILED,
+                timestamp=ts,
+            )
+
+        # -------------------------------------------------------------
         # Scenario UC-01: "What am I looking at?" / Screen Understanding
         # -------------------------------------------------------------
         if any(k in query_norm for k in ["what am i looking at", "what is on my screen", "describe screen"]):
             app_name = request.screen_context.application_name if request.screen_context else "your active window"
             win_title = request.screen_context.window_title if request.screen_context else "Desktop"
-            ocr_snippet = (
+            raw_snippet = (
                 request.screen_context.ocr_text[:120]
                 if request.screen_context and request.screen_context.ocr_text
                 else "No text detected."
+            )
+            ocr_snippet = (
+                RuleBasedSensitiveDataScanner.redact(raw_snippet)
+                if RuleBasedSensitiveDataScanner.scan(raw_snippet)[0]
+                else raw_snippet
             )
 
             return ReasoningResult(

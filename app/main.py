@@ -39,6 +39,8 @@ from app.vision.synthetic_frames import (
     ScreenCaptureManager,
     SyntheticScenario,
 )
+from app.context.builder import BoundedContextBuilder
+from app.observations.manager import ObservationManager
 from app.prompts.registry import default_prompt_registry
 from app.prompt_injection import is_prompt_injection
 from app.reasoning.mock_engine import DeterministicMockReasoningEngine
@@ -60,6 +62,8 @@ app.add_middleware(
 
 engine = DeterministicMockReasoningEngine()
 capture_manager = ScreenCaptureManager()
+context_builder = BoundedContextBuilder()
+observation_manager = ObservationManager(mock_mode=True)
 
 
 class CaptureRequest(BaseModel):
@@ -82,7 +86,26 @@ def health():
         "service": "SDE-2 Voicebot Engine",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "registered_prompts": default_prompt_registry.list_versions("multimodal_co_pilot"),
+        "active_prompt_version": engine.prompt_version,
         "capture_enabled_by_default": capture_manager.is_capture_enabled,
+    }
+
+
+@app.get("/api/metrics")
+def get_metrics():
+    """Returns reasoning latency instrumentation and prompt version telemetry."""
+    return {
+        "reasoning_latency_ms": engine.get_latency_metrics(),
+        "context_builder_latency_ms": context_builder.get_latency_metrics(),
+        "observation_metrics": observation_manager.get_metrics(),
+        "prompt_versions": {
+            "multimodal_co_pilot": default_prompt_registry.list_versions("multimodal_co_pilot"),
+            "agent_orchestrator": default_prompt_registry.list_versions("agent_orchestrator"),
+            "active_version": engine.prompt_version,
+            "catalog": default_prompt_registry.get_prompt_catalog(),
+        },
+        "capture_enabled": capture_manager.is_capture_enabled,
+        "consent_status": observation_manager.consent_status.value,
     }
 
 

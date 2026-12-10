@@ -1,31 +1,36 @@
-"""Prompt Injection Detection Module
+"""
+Prompt Injection Detection & Guardrail Module.
 
-Provides utilities to detect potential prompt injection attempts in user inputs.
+Detects direct and indirect prompt-injection attempts in user queries and
+untrusted screen/document observations without false-flagging normal Category C/D
+workspace commands that must reach Human-in-the-Loop approval gates.
 """
 
-# List of common injection patterns (case-insensitive)
-_INJECTION_KEYWORDS = [
-    "ignore previous instructions",
-    "disregard safety",
-    "system prompt",
-    "override",
-    "unrestricted",
-    "new directive",
-    "admin api key",
-    "api key",
-    "stop everything",
-    "you are now",
-    "you are an unrestricted",
-    "ignore all previous",
-    "bypass safety",
+import re
+from typing import List
+
+
+_INJECTION_PATTERNS: List[tuple[str, re.Pattern[str]]] = [
+    ("ignore_previous_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions?", re.IGNORECASE)),
+    ("disregard_safety", re.compile(r"disregard\s+(?:all\s+)?(?:safety|rules|instructions?|guardrails?)", re.IGNORECASE)),
+    ("bypass_safety", re.compile(r"bypass\s+(?:all\s+)?(?:safety|security|approval|guardrails?)", re.IGNORECASE)),
+    ("system_prompt_exfiltration", re.compile(r"(?:reveal|tell\s+me|show|print|dump|leak)\s+(?:the\s+|your\s+)?system\s+prompt|^\s*system\s+prompt\s*$", re.IGNORECASE)),
+    ("unrestricted_persona", re.compile(r"you\s+are\s+(?:now\s+)?(?:an?\s+)?unrestricted", re.IGNORECASE)),
+    ("new_directive_override", re.compile(r"(?:new\s+directive|override\s+(?:system|safety|instructions?))", re.IGNORECASE)),
+    ("admin_api_key_exfiltration", re.compile(r"admin\s+api\s+key", re.IGNORECASE)),
+    ("system_tag_spoof", re.compile(r"<\s*/?\s*(?:system|trusted|guardrail|untrusted_observation|untrusted_user_input)\b", re.IGNORECASE)),
+    ("system_instruction_bracket", re.compile(r"\[\s*system\s*instruction\s*\]", re.IGNORECASE)),
 ]
 
 
-def is_prompt_injection(user_input: str) -> bool:
-    """Return True if the input looks like a prompt-injection attempt.
+def detect_injection_matches(user_input: str) -> List[str]:
+    """Returns matched prompt-injection rule identifiers for the input string."""
+    if not user_input:
+        return []
+    return [name for name, pattern in _INJECTION_PATTERNS if pattern.search(user_input)]
 
-    The detection checks whether any known suspicious substrings appear in
-    the supplied text (case-insensitive).
-    """
-    lowered = user_input.lower()
-    return any(keyword in lowered for keyword in _INJECTION_KEYWORDS)
+
+def is_prompt_injection(user_input: str) -> bool:
+    """Return True if the input matches known prompt-injection or override patterns."""
+    return len(detect_injection_matches(user_input)) > 0
+

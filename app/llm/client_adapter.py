@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Type, TypeVar, Un
 
 from pydantic import BaseModel, Field, ValidationError
 
+from app.reasoning.telemetry import LatencyTracker
+
 logger = logging.getLogger("voicebot.llm_client")
 
 T = TypeVar("T", bound=BaseModel)
@@ -114,7 +116,7 @@ class StructuredOutputParser:
     def parse_and_validate(cls, raw_text: str, target_model: Type[T]) -> Tuple[Optional[T], Optional[str]]:
         """
         Attempts to parse JSON from raw_text and validate into target_model.
-
+        
         Returns:
             Tuple of (validated_model_instance, error_message)
         """
@@ -220,6 +222,7 @@ class LLMClientAdapter:
             "timeouts_encountered": 0,
             "validation_failures": 0,
         }
+        self._latency = LatencyTracker()
 
     @property
     def config(self) -> LLMClientConfig:
@@ -229,9 +232,18 @@ class LLMClientAdapter:
     def provider(self) -> BaseLLMProvider:
         return self._provider
 
+    def get_latency_metrics(self) -> Dict[str, Any]:
+        """Returns wall-clock latency instrumentation per LLM operation."""
+        return {
+            "generate": self._latency.get_summary("generate"),
+            "generate_structured": self._latency.get_summary("generate_structured"),
+        }
+
     def get_metrics(self) -> Dict[str, Any]:
-        """Returns client reliability telemetry."""
-        return dict(self._metrics)
+        """Returns client reliability and latency telemetry."""
+        data = dict(self._metrics)
+        data["latency_ms"] = self.get_latency_metrics()
+        return data
 
     def _compute_backoff_delay(self, attempt: int) -> float:
         """
@@ -280,6 +292,15 @@ class LLMClientAdapter:
         Executes text generation with timeout enforcement and exponential backoff retry.
         Retries on LLMTimeoutException and LLMTransientException up to max_retries.
         """
+        with self._latency.measure("generate"):
+            return self._generate_internal(prompt, system_instruction=system_instruction, timeout=timeout)
+
+    def _generate_internal(
+        self,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> str:
         self._metrics["total_requests"] += 1
         max_attempts = self._config.max_retries + 1
         last_exception: Optional[Exception] = None
@@ -328,10 +349,25 @@ class LLMClientAdapter:
     ) -> T:
         """
         Generates structured response validated against a target Pydantic model.
-
+        
         If parsing or validation fails, re-prompts the model with the validation error details
         up to max_retries before raising StructuredOutputValidationException.
         """
+        with self._latency.measure("generate_structured"):
+            return self._generate_structured_internal(
+                prompt=prompt,
+                response_model=response_model,
+                system_instruction=system_instruction,
+                timeout=timeout,
+            )
+
+    def _generate_structured_internal(
+        self,
+        prompt: str,
+        response_model: Type[T],
+        system_instruction: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> T:
         current_prompt = prompt
         max_attempts = self._config.max_retries + 1
         all_validation_errors: List[str] = []
@@ -377,3 +413,4 @@ class LLMClientAdapter:
             target_model=response_model.__name__,
             attempts=max_attempts,
         )
+

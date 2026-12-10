@@ -21,7 +21,6 @@ DEFAULT_FIXED_TIMESTAMP: datetime = datetime(2026, 10, 26, 12, 0, 0, tzinfo=time
 DEFAULT_FIXED_UID: str = "00000000"
 
 
-
 class SyntheticScenario(str, Enum):
     """
     Standard pre-configured synthetic screen contexts matching PRD Personas & Use Cases.
@@ -84,7 +83,7 @@ class ScreenCaptureManager:
     ) -> ScreenContext:
         """
         Captures or generates a synthetic screen frame.
-
+        
         Args:
             scenario: Preset synthetic scenario to generate.
             allow_fallback_when_disabled: If True, returns a safe redacted placeholder frame

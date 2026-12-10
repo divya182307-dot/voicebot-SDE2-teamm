@@ -156,3 +156,4 @@ class GroundedAnswer(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc),
         description="UTC generation timestamp."
     )
+

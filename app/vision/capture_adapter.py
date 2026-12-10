@@ -168,7 +168,7 @@ class SyntheticCaptureProvider(BaseCaptureProvider):
 class OptInCaptureAdapter:
     """
     Opt-in Screen Capture Adapter with Sampling Rate Limiting and Size Enforcement.
-
+    
     Guarantees:
     1. Opt-in Required: Strictly disabled by default. Requires explicit opt_in() or authorized_session().
     2. Sampling Rate Limits: Enforces minimum interval and maximum samples per minute to prevent continuous surveillance.
@@ -183,16 +183,16 @@ class OptInCaptureAdapter:
     ):
         self._provider: BaseCaptureProvider = provider or SyntheticCaptureProvider()
         self._config: CaptureConfig = config or CaptureConfig()
-
+        
         # Privacy state: Strictly disabled by default (opt-in)
         self._opt_in: bool = False
         self._consent_withdrawn: bool = False
         self._consent_token: Optional[str] = None
         self._consent_timestamp: Optional[datetime] = None
-
+        
         # Clock provider (allows deterministic time injection in tests)
         self._clock = clock or time.time
-
+        
         # Sampling state tracking (sliding window of timestamps in seconds)
         self._sample_timestamps: Deque[float] = deque()
         self._last_capture_time: float = 0.0
@@ -256,12 +256,12 @@ class OptInCaptureAdapter:
     def can_sample(self) -> Tuple[bool, float]:
         """
         Evaluates whether a capture is currently permissible under sampling limits.
-
+        
         Returns:
             Tuple of (is_allowed: bool, wait_seconds: float)
         """
         now = float(self._clock())
-
+        
         # 1. Enforce minimum interval between consecutive captures
         if self._last_capture_time > 0:
             elapsed = now - self._last_capture_time
@@ -284,7 +284,7 @@ class OptInCaptureAdapter:
     def compute_bounded_dimensions(self, width: int, height: int) -> Tuple[int, int, bool]:
         """
         Computes aspect-ratio preserved dimensions conforming to size limits.
-
+        
         Returns:
             Tuple of (clamped_width: int, clamped_height: int, was_resized: bool)
         """
@@ -395,3 +395,4 @@ class OptInCaptureAdapter:
             "max_width": self._config.max_width,
             "max_height": self._config.max_height,
         }
+

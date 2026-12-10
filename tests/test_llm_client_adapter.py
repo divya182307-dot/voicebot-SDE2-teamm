@@ -276,3 +276,4 @@ def test_structured_output_validation_exhausted_raises_exception():
     assert "SampleTargetSchema" in str(exc_info.value)
     assert exc_info.value.target_model == "SampleTargetSchema"
     assert exc_info.value.attempts == 2
+

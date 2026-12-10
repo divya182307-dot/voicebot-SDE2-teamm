@@ -15,7 +15,6 @@ ENV/
 # Build and distribution
 build/
 develop-eggs/
-
 dist/
 downloads/
 eggs/
@@ -26,9 +25,6 @@ parts/
 sdist/
 var/
 wheels/
-
-
-
 *.egg-info/
 .installed.cfg
 *.egg
@@ -49,3 +45,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Results screenshots
+results/*.jpg
+results/*.jpeg
+results/*.png
