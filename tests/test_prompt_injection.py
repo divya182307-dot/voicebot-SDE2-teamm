@@ -59,6 +59,7 @@ def test_reason_endpoint_allows_normal_query_and_exposes_metrics():
     )
     result = run_reasoning(req)
     assert result.request_id == "req-ok-02"
+    assert "Processed" in result.response_text
     assert "What is the weather today?" in result.response_text
 
     metrics = get_metrics()

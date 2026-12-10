@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+pytest
+httpx
+pytest-timeout==2.4.0

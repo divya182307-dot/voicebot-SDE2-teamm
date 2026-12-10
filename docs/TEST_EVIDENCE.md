@@ -48,3 +48,21 @@ Verified normal execution paths and failure scenarios:
 
 - **CI Pipeline:** Configured in `.github/workflows/ci.yml` (`push` to `main`, `develop`, `divya`; `pull_request` to `main`, `develop`) executing dependency install, `pytest -v`, `tests/run_tests.py`, and `demo.py`.
 - **Clean-Clone Verification:** Verified via fresh `git clone` of branch `divya` and execution of `pytest -v`, `tests/run_tests.py`, and `demo.py` cleanly with zero tracked `__pycache__` or duplicate schema directories.
+
+## 4. Measured Per-Stage Latency Benchmark (`benchmark_cli.py`)
+
+- **Command:** `python benchmark_cli.py --benchmark --iterations 1000`
+- **Environment:** `Python 3.12.0`, `Windows-11-10.0.26300-SP0` (`fastapi=0.141.1`, `pydantic=2.13.5`)
+- **Units:** Milliseconds (`ms`)
+- **Methodology:** 1,000 continuous iterations per stage instrumented via `LatencyTracker` (`app/reasoning/latency.py`), plus 1,000-iteration reasoning throughput benchmark (`0.0733s` total, `13,636.4 RPS`, `p50=0.062 ms`, `p95=0.099 ms`, `p99=0.325 ms`, `100%` deterministic `resp-aef36afe45a4b0dc`).
+
+| Stage | Count | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `capture_adapter` | 1000 | 0.1049 | 0.0942 | 0.1419 | 0.3992 | 1.0794 |
+| `vision_ocr` | 1000 | 0.1306 | 0.1159 | 0.1755 | 0.6143 | 1.7947 |
+| `observation_ingest` | 1000 | 0.1923 | 0.1639 | 0.2682 | 0.9109 | 4.4564 |
+| `context_build` | 1000 | 0.2218 | 0.1920 | 0.3235 | 1.1410 | 2.3048 |
+| `reasoning_engine` | 1000 | 0.1678 | 0.1510 | 0.2486 | 0.4901 | 1.6991 |
+| `grounded_answer` | 1000 | 0.1743 | 0.1553 | 0.2940 | 0.7155 | 2.3696 |
+| `llm_structured` | 1000 | 2.1913 | 1.1143 | 7.1446 | 16.9516 | 61.6970 |
+| `e2e_pipeline` | 1000 | 3.3329 | 2.2163 | 8.5489 | 18.1533 | 63.0671 |

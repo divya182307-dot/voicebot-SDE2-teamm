@@ -116,6 +116,7 @@ def run_reasoning(request: ReasoningRequest):
     """
     if is_prompt_injection(request.user_query):
         raise HTTPException(status_code=400, detail="Prompt injection detected")
+
     try:
         result = engine.reason(request)
         return result
@@ -577,3 +578,77 @@ def serve_ui():
 </html>
 """
     return HTMLResponse(content=html_content)
+
+# Week 3: session API integration (preserves the existing UI and API routes)
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import (
+    http_exception_handler,
+    request_validation_exception_handler,
+)
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.api_routes import (
+    router as session_router,
+    idempotency_store,
+    event_history,
+    event_subscribers,
+    JSONFormatter,
+)
+from app.errors import create_error
+from app.middleware import RequestIDMiddleware
+
+app.include_router(session_router)
+app.add_middleware(RequestIDMiddleware)
+
+
+def _session_error_response(request, status_code, code, message, retryable=False):
+    correlation = getattr(request.state, "correlation_id", "unknown")
+    request_id = getattr(request.state, "request_id", "unknown")
+    error = create_error(
+        code=code,
+        message=message,
+        correlation_id=correlation,
+        retryable=retryable,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content=error.model_dump(),
+        headers={
+            "X-Request-ID": request_id,
+            "X-Correlation-ID": correlation,
+        },
+    )
+
+
+@app.exception_handler(StarletteHTTPException)
+async def session_http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if request.url.path.startswith("/api/"):
+        return await http_exception_handler(request, exc)
+
+    return _session_error_response(
+        request, exc.status_code, "HTTP_ERROR",
+        "The request could not be completed.",
+        retryable=exc.status_code >= 500,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def session_validation_exception_handler(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith("/api/"):
+        return await request_validation_exception_handler(request, exc)
+
+    return _session_error_response(
+        request, 422, "INVALID_REQUEST",
+        "The request contains invalid data.",
+    )
+
+
+@app.exception_handler(ValueError)
+async def session_transition_exception_handler(request: Request, exc: ValueError):
+    if request.url.path.startswith("/sessions/"):
+        return _session_error_response(
+            request, 409, "INVALID_SESSION_TRANSITION",
+            "The requested session transition is not allowed.",
+        )
+    raise exc

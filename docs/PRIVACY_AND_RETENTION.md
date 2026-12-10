@@ -76,3 +76,18 @@ All active prompt templates and versions are maintained in `PromptRegistry` (`ap
 - `agent_orchestrator` `1.0.0` (multi-step planning)
 
 Runtime prompt versions and SHA-256 checksums are recorded on every `Observation` (`metadata["prompt_version"]`), on `DeterministicMockReasoningEngine.prompt_version`, and exposed via `GET /api/health` and `GET /api/metrics`.
+
+## 6. Measured Per-Stage Latency Results
+
+Measured via `python benchmark_cli.py --benchmark --iterations 1000` on `Python 3.12.0` (`Windows-11-10.0.26300-SP0`), `1,000` iterations per stage in milliseconds (`ms`) using `LatencyTracker`:
+
+| Stage | Count | Mean (ms) | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `capture_adapter` | 1000 | 0.1049 | 0.0942 | 0.1419 | 0.3992 | 1.0794 |
+| `vision_ocr` | 1000 | 0.1306 | 0.1159 | 0.1755 | 0.6143 | 1.7947 |
+| `observation_ingest` | 1000 | 0.1923 | 0.1639 | 0.2682 | 0.9109 | 4.4564 |
+| `context_build` | 1000 | 0.2218 | 0.1920 | 0.3235 | 1.1410 | 2.3048 |
+| `reasoning_engine` | 1000 | 0.1678 | 0.1510 | 0.2486 | 0.4901 | 1.6991 |
+| `grounded_answer` | 1000 | 0.1743 | 0.1553 | 0.2940 | 0.7155 | 2.3696 |
+| `llm_structured` | 1000 | 2.1913 | 1.1143 | 7.1446 | 16.9516 | 61.6970 |
+| `e2e_pipeline` | 1000 | 3.3329 | 2.2163 | 8.5489 | 18.1533 | 63.0671 |
