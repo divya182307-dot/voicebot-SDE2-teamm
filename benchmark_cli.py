@@ -17,10 +17,17 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
-from app.schemas.common import InputModality
-from app.schemas.reasoning import ReasoningRequest, ReasoningResult
+from app.context.builder import BoundedContextBuilder, BoundedContextConfig
+from app.llm.client_adapter import LLMClientAdapter, MockDeterministicLLMProvider
+from app.observations.manager import ObservationManager
 from app.reasoning.mock_engine import DeterministicMockReasoningEngine
+from app.reasoning.telemetry import LatencyTracker
+from app.schemas.common import ContextType, InputModality
+from app.schemas.context import ContextItem, ScreenContext, SourceReference
+from app.schemas.reasoning import ReasoningRequest, ReasoningResult
+from app.vision.capture_adapter import CaptureConfig, OptInCaptureAdapter
 from app.vision.synthetic_frames import ScreenCaptureManager, SyntheticScenario
+from app.vision.vision_adapter import DeterministicVisionAdapter
 
 
 def banner(title: str):
@@ -156,6 +163,130 @@ def run_performance_benchmark(engine: DeterministicMockReasoningEngine, iteratio
     print(f"  [+] 99th Percentile (P99)  : {p99:.3f} ms")
     print(f"  [+] 100% Deterministic     : {all_deterministic} (All output IDs match '{first_response_id}')")
     print(f"  [+] Performance Status     : EXCELLENT (< 5ms SLA met)")
+
+    run_per_stage_benchmark(iterations=iterations)
+
+
+class _BenchmarkClock:
+    """Fast virtual clock for capture adapter rate-limit compliance during benchmarking."""
+
+    def __init__(self, start: float = 1000.0):
+        self._t = start
+
+    def __call__(self) -> float:
+        self._t += 2.0
+        return self._t
+
+
+def run_per_stage_benchmark(iterations: int = 1000):
+    """Measures real per-stage wall-clock p50/p95 latencies using shared LatencyTracker."""
+    banner(f"TEST 4: PER-STAGE LATENCY BENCHMARK ({iterations:,} ITERATIONS)")
+
+    tracker = LatencyTracker(max_samples_per_op=max(1000, iterations))
+    capture_adapter = OptInCaptureAdapter(
+        config=CaptureConfig(min_interval_seconds=1.0, max_samples_per_minute=300),
+        clock=_BenchmarkClock(),
+    )
+    capture_adapter.opt_in("bench-consent")
+    vision_adapter = DeterministicVisionAdapter()
+    obs_manager = ObservationManager(mock_mode=True, deduplicate_frames=True)
+    obs_manager.opt_in("bench-obs-consent")
+    context_builder = BoundedContextBuilder(BoundedContextConfig(token_budget=512))
+    engine = DeterministicMockReasoningEngine()
+
+    valid_json_payload = (
+        '{"response_id":"resp-bench-01","request_id":"req-bench-01","session_id":"sess-bench",'
+        '"user_intent":"explain_technical_error","response_text":"ZeroDivisionError detected.",'
+        '"tool_call_required":false,"risk_level":"category_a_informational",'
+        '"requires_user_approval":false,"confidence_score":0.95,"processing_time_ms":1.0,"status":"success"}'
+    )
+    llm_client = LLMClientAdapter(
+        provider=MockDeterministicLLMProvider(default_response=valid_json_payload),
+        sleeper=lambda _: None,
+    )
+
+    sample_item = ContextItem(
+        item_id="bench-ctx-1",
+        context_type=ContextType.TERMINAL_OUTPUT,
+        title="Traceback",
+        content="ZeroDivisionError: division by zero in calculate_average",
+        source=SourceReference(source_id="src-bench-term", source_type="terminal"),
+        relevance_score=0.95,
+    )
+    context_builder.add_item(sample_item)
+
+    for i in range(iterations):
+        with tracker.measure("e2e_pipeline"):
+            with tracker.measure("capture_adapter"):
+                frame = capture_adapter.capture(scenario=SyntheticScenario.CODE_EDITOR_ERROR)
+
+            # Unique window title/content per iteration avoids artificial duplicate short-circuiting
+            obs_frame = ScreenContext(
+                capture_id=f"cap-bench-{i}",
+                timestamp=frame.timestamp,
+                application_name=frame.application_name,
+                window_title=f"calculator_{i}.py",
+                width=frame.width,
+                height=frame.height,
+                ocr_text=f"{frame.ocr_text} [iter={i}]",
+                ocr_confidence=frame.ocr_confidence,
+            )
+
+            with tracker.measure("vision_ocr"):
+                vision_adapter.analyze_visuals(obs_frame)
+
+            with tracker.measure("observation_ingest"):
+                obs_manager.ingest_screen_frame(obs_frame, reference_time=obs_frame.timestamp)
+
+            with tracker.measure("context_build"):
+                curated = context_builder.build(
+                    query="Why is calculate_average failing?",
+                    screen_context=obs_frame,
+                    now=obs_frame.timestamp,
+                )
+
+            req = ReasoningRequest(
+                request_id=f"req-bench-{i}",
+                session_id="sess-bench",
+                user_query="Why is this failing?",
+                modality=InputModality.MULTIMODAL,
+                screen_context=obs_frame,
+                context_items=curated.selected_items,
+            )
+
+            with tracker.measure("reasoning_engine"):
+                engine.reason(req)
+
+            with tracker.measure("grounded_answer"):
+                obs_manager.generate_grounded_answer("Why is this failing?")
+
+            with tracker.measure("llm_structured"):
+                llm_client.generate_structured("Explain the error", response_model=ReasoningResult)
+
+        # Keep in-memory observation map bounded across large iteration counts
+        if len(obs_manager._active_observations) >= 64:
+            obs_manager.purge_buffers()
+
+    stages = [
+        "capture_adapter",
+        "vision_ocr",
+        "observation_ingest",
+        "context_build",
+        "reasoning_engine",
+        "grounded_answer",
+        "llm_structured",
+        "e2e_pipeline",
+    ]
+    print("\n--- [PER-STAGE LATENCY DISTRIBUTION (ms)] ---")
+    print(f"  {'Stage':<20} {'Count':>7} {'Mean':>9} {'P50':>9} {'P95':>9} {'P99':>9} {'Max':>9}")
+    print("  " + "-" * 67)
+    for stage in stages:
+        s = tracker.get_summary(stage)
+        print(
+            f"  {stage:<20} {s['count']:>7d} {s['mean_ms']:>9.4f} {s['p50_ms']:>9.4f} "
+            f"{s['p95_ms']:>9.4f} {s['p99_ms']:>9.4f} {s['max_ms']:>9.4f}"
+        )
+    return tracker.get_summary()
 
 
 def main():
